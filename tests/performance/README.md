@@ -2,7 +2,7 @@
 
 This directory contains reproducible [k6](https://k6.io) load test scenarios targeting Tollgate data-plane gateways and Arbiter control-plane workflows.
 
-> **Important:** Full end-to-end k6 benchmarks must run against a live Compose/containerized deployment (`arbiter` + `postgres` + `tollgate-1..3` + `upstream`). When Docker/PostgreSQL are unavailable, host microbenchmarks (`go test -bench=. -benchmem ./tokenbucket/...`) measure in-process enforcement engine overhead separately and are documented alongside container test methodology in [PERFORMANCE_BENCHMARK_REPORT.md](../../docs/testing/PERFORMANCE_BENCHMARK_REPORT.md).
+> **Important:** Full end-to-end k6 benchmarks must run against a live Compose/containerized deployment (`arbiter` + `postgres` + `tollgate-1..3` + `upstream`). When Docker/PostgreSQL are unavailable, host microbenchmarks (`go test -bench=. -benchmem ./tokenbucket/...`) measure in-process enforcement engine overhead separately.
 
 ## Scenarios
 
@@ -17,7 +17,7 @@ This directory contains reproducible [k6](https://k6.io) load test scenarios tar
 
 ```bash
 # Reproducible full suite (with CPU isolation & direct container IP when running on Docker host)
-EVIDENCE_DIR=docs/testing/evidence bash tests/performance/run-perf-suite.sh
+EVIDENCE_DIR=tmp/perf-evidence bash tests/performance/run-perf-suite.sh
 
 # Or run individual scripts targeting http://localhost:8080 (Arbiter) and http://localhost:8081..8083 (Tollgate)
 k6 run tests/performance/sustained.js

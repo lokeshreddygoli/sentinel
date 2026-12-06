@@ -17,7 +17,7 @@ A multi-tenant, distributed API gateway platform designed to enforce shared quot
 
 **Designed and developed by [Lokesh Reddy](https://github.com/lokeshreddygoli) & [Tejaswini](https://github.com/Tejaswinikanaparthi)**
 
-[Overview](#overview) · [Architecture](#architecture) · [Quick Start](#quick-start) · [Live Demo](#live-demo) · [Engineering Results](#engineering-results) · [Deployment & Rollback](#deployment-and-rollback) · [Documentation](#documentation)
+[Overview](#overview) · [Architecture](#architecture) · [Quick Start](#quick-start) · [Live Demo](#live-demo) · [Engineering Results](#engineering-results) · [Deployment & Rollback](#deployment-and-rollback)
 
 </div>
 
@@ -127,8 +127,6 @@ available_pool + active_leased + settled_consumed + uncertain_expired
                          = authorized_budget
 ```
 
-Read the [quota correctness invariants](docs/architecture/QUOTA_CORRECTNESS_INVARIANTS.md), [loan lifecycle](docs/architecture/QUOTA_LIFECYCLE_AND_LOANS.md), and [authentication and threat model](docs/security/AUTHENTICATION_AND_THREAT_MODEL.md) for formal accounting rules, zero-trust controls, and failure boundaries.
-
 ## Technology
 
 | Layer | Stack |
@@ -167,7 +165,7 @@ SENTINEL_IMAGE_TAG=demo-$(date -u +%Y%m%d%H%M%S) \
 ENABLE_SIDECAR=true bash scripts/deploy.sh
 ```
 
-> The default Compose configuration uses development credentials for local testing only. For hardened mTLS deployment (`docker-compose.mtls.yml`), generate isolated node certificates (`scripts/generate-certs.sh`) and provide non-default secrets; see [deployment and rollback](docs/operations/DEPLOYMENT_AND_ROLLBACK.md).
+> The default Compose configuration uses development credentials for local testing only. For hardened mTLS deployment (`docker-compose.mtls.yml`), generate isolated node certificates (`scripts/generate-certs.sh`) and provide non-default secrets.
 
 ### 2. Service endpoints
 
@@ -212,7 +210,7 @@ The script provisions an isolated tenant, route, strict policy (`quotaLimit=3`),
 
 | Verification milestone | Observed verified result |
 | :--- | :--- |
-| Static & contract checks | `scripts/verify-all.sh` passed (`verify-layout.sh` 23/23, `buf lint`, `spotlessCheck`, `go vet`) |
+| Static & contract checks | `scripts/verify-all.sh` passed (`verify-layout.sh` 20/20, `buf lint`, `spotlessCheck`, `go vet`) |
 | Java tests & PostgreSQL 16 integration | **25/25 passed** (`23` unit/ArchUnit/MockMvc + `2` Testcontainers PostgreSQL 16 integration tests, `0` skipped) |
 | Go tests & race detection | All 10 tested Go packages passed `gofmt`, `go vet`, and `go test -race -count=1` (`0` data races) |
 | Usage spool durability (`SIGKILL`) | Subprocess `Process.Kill()` test with `32` (`>8`) critical records survived without `Close()`/`FlushOnce()`, recovered monotonically, and deduplicated across replays; concurrent group-commit batching, disk fault injection, and delayed-network isolation tests passed under `-race` |
@@ -239,8 +237,6 @@ End-to-end k6 benchmarks (WSL2 12-thread laptop, CPU isolation `0-3`/`4-5`/`6-11
 - **Resource bounds (180s extended sustained):** `tollgate-1` RSS held steady at `10.36–11.77 MiB`, `spool_utilization_ratio` stayed `< 0.01%` (`4.49e-5` to `8.99e-5`), `active_buckets` stayed at `5`, and `arbiter` RSS plateaued at `460–469.5 MiB`.
 - **Known limitations:** Single-host WSL2 `ext4.vhdx` virtualized disk `fsync` (~10–14 ms) and 500-VU shared-CPU contention affect `sustained.js` (60s) and `burst.js` tail latency; production latency benchmarks should run on dedicated Linux hosts with NVMe storage.
 
-[Full benchmark report](docs/testing/PERFORMANCE_BENCHMARK_REPORT.md) · [Testing and chaos report](docs/testing/TESTING_AND_CHAOS_REPORT.md)
-
 ## Deployment and Rollback
 
 ```bash
@@ -258,8 +254,6 @@ bash scripts/rollback.sh
 - `deploy.sh` refuses mutable tags (`latest`, `dev-local`), rejects overwriting an existing immutable tag with a different image digest, stores secret-free (`--no-interpolate`) Compose snapshots with `0600`/`0700` permissions, and triggers automatic rollback if any rolling stage fails.
 - `.github/workflows/release.yml` builds all 4 images, runs Trivy `CRITICAL,HIGH` scans before push, prevents immutable tag overwrites, verifies remote manifest digests vs `sha-<commit>`, generates SPDX SBOMs + `SHA256SUMS.txt`, and publishes the GitHub Release when a `v*.*.*` tag is pushed.
 
-[Deployment and rollback runbook](docs/operations/DEPLOYMENT_AND_ROLLBACK.md)
-
 ## Verification Commands
 
 ```bash
@@ -276,25 +270,8 @@ bash scripts/verify-all.sh
 (cd tollgate && go test -run='^$' -bench=. -benchmem ./tokenbucket/... ./gateway/proxy/...)
 
 # Performance suite against a running local Compose stack
-EVIDENCE_DIR=docs/testing/evidence bash tests/performance/run-perf-suite.sh
+EVIDENCE_DIR=tmp/perf-evidence bash tests/performance/run-perf-suite.sh
 ```
-
-## Documentation
-
-| Topic | Reference |
-| :--- | :--- |
-| System design | [Architecture](docs/architecture/ARCHITECTURE.md) |
-| API contracts | [REST API](docs/api/REST_API.md) · [gRPC API](docs/api/GRPC_PROTO_API.md) |
-| Database and quota ledger | [Schema](docs/database/DATABASE_SCHEMA.md) · [Correctness invariants](docs/architecture/QUOTA_CORRECTNESS_INVARIANTS.md) |
-| Quota borrowing | [Loan lifecycle](docs/architecture/QUOTA_LIFECYCLE_AND_LOANS.md) |
-| Security | [Authentication and threat model](docs/security/AUTHENTICATION_AND_THREAT_MODEL.md) |
-| Operations | [Deployment and rollback](docs/operations/DEPLOYMENT_AND_ROLLBACK.md) · [Failure handling](docs/operations/FAILURE_HANDLING.md) |
-| Metrics | [Observability and SLOs](docs/operations/OBSERVABILITY_SLOS.md) |
-| Feature coverage | [43-capability traceability matrix](docs/FEATURE_TRACEABILITY_MATRIX.md) |
-| Scorecard & status | [Quality scorecard](docs/QUALITY_SCORECARD.md) · [Implementation & release readiness](docs/implementation-status.md) |
-| Decision history | [Architecture decision records](docs/adr/) |
-
-[Complete documentation index →](docs/README.md)
 
 ## Release Status
 

@@ -56,3 +56,8 @@ infra/certificates/generated/
 *.crt
 *.csr
 *.srl
+
+# Local-only and editor AI scaffolding
+.cursor/
+prompts/
+docs/

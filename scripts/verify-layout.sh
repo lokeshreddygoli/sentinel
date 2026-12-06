@@ -25,10 +25,7 @@ required_paths=(
   "tests/chaos"
   "tests/performance"
   ".github/workflows"
-  "docs"
   "scripts"
-  "prompts"
-  ".cursor/rules/sentinel.md"
 )
 
 forbidden_paths=(
