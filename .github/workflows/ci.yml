@@ -13,10 +13,13 @@ jobs:
   layout-and-proto:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: bufbuild/buf-setup-action@v1
+      - uses: bufbuild/buf-action@v1
+        with:
+          setup_only: true
+          github_token: ${{ secrets.GITHUB_TOKEN }}
       - name: Ensure & verify executable permissions on wrappers & Linux scripts
         run: |
           chmod +x arbiter/gradlew scripts/*.sh tests/chaos/*.sh
@@ -38,8 +41,8 @@ jobs:
     runs-on: ubuntu-latest
     needs: layout-and-proto
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
@@ -58,8 +61,8 @@ jobs:
     runs-on: ubuntu-latest
     needs: layout-and-proto
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: tollgate/tokenbucket/go.mod
           cache-dependency-path: tollgate/**/go.sum
@@ -77,7 +80,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: layout-and-proto
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Ensure scripts are executable in this independent job
@@ -119,11 +122,11 @@ jobs:
           sudo bash -c 'test "$(stat -c "%u:%g" /tmp/ci-certs/services/prometheus/metrics.password)" = "65534:65534"'
           sudo rm -rf /tmp/ci-certs
       - name: Secret scan (gitleaks)
-        uses: gitleaks/gitleaks-action@v2
+        uses: gitleaks/gitleaks-action@v3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Filesystem vulnerability, dependency & misconfiguration scan (Trivy)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: fs
           scan-ref: .
@@ -134,7 +137,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [arbiter, tollgate, security-scans]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Ensure deployment & test scripts are executable in this independent job
         run: chmod +x scripts/*.sh tests/chaos/*.sh && test -x scripts/deploy.sh && test -x scripts/rollback.sh && test -x scripts/verify-vertical-slice.sh
       - name: Staged dev deployments, sidecar transitions, immutable-tag conflict, auto-rollback & manual rollback
