@@ -303,6 +303,7 @@ Computer Science undergraduate · VIT-AP
 Distributed systems · Backend engineering · System design
 
 [GitHub @lokeshreddygoli](https://github.com/lokeshreddygoli) · [lokeshreddygoli2005@gmail.com](mailto:lokeshreddygoli2005@gmail.com)
+
 [GitHub @kanaparthitejaswini](https://github.com/Tejaswinikanaparthi) · [kanaparthitejaswini02@gmail.com](mailto:kanaparthitejaswini02@gmail.com)
 
 
