@@ -169,6 +169,7 @@ func mustSpool(t *testing.T) *usage.Spool {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = sp.Close() })
 	return sp
 }
 

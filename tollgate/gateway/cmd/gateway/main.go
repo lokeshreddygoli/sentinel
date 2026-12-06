@@ -160,11 +160,20 @@ func main() {
 		logger.Error("failed to initialize usage spool", "error", err)
 		os.Exit(1)
 	}
-	defer spool.Close()
+	spoolClosed := false
+	defer func() {
+		if !spoolClosed {
+			if closeErr := spool.Close(); closeErr != nil {
+				logger.Error("failed to close usage spool", "error", closeErr)
+			}
+		}
+	}()
 	reporter := usage.NewReporter(spool, ctrlClient, gatewayID, nodeEpoch, 500, 500*time.Millisecond)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	repCtx, repCancel := context.WithCancel(context.Background())
+	defer repCancel()
 
 	if err := verifier.RefreshJWKS(ctx); err != nil {
 		logger.Warn("initial JWKS fetch failed, background refresh will retry", "error", err)
@@ -174,7 +183,7 @@ func main() {
 	if gossipMgr != nil {
 		gossipMgr.Run(ctx)
 	}
-	go reporter.Run(ctx)
+	go reporter.Run(repCtx)
 
 	enfOpts := []enforcer.EnforcerOption{enforcer.WithMaxPolicyStaleness(maxStale)}
 	if gossipMgr != nil {
@@ -269,12 +278,20 @@ func main() {
 	logger.Info("shutting down tollgate gateway")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	_ = httpSrv.Shutdown(shutdownCtx)
+	_ = metricsSrv.Shutdown(shutdownCtx)
 	if gossipMgr != nil {
 		gossipMgr.Shutdown(shutdownCtx)
 	}
 	ctrlClient.ReleaseAllActiveLeases(shutdownCtx)
-	_ = httpSrv.Shutdown(shutdownCtx)
-	_ = metricsSrv.Shutdown(shutdownCtx)
+	repCancel()
+	if flushErr := reporter.WaitFlush(shutdownCtx); flushErr != nil {
+		logger.Warn("final usage spool flush incomplete on shutdown; critical records remain durable on disk", "error", flushErr)
+	}
+	if closeErr := spool.Close(); closeErr != nil {
+		logger.Error("failed to close usage spool on shutdown", "error", closeErr)
+	}
+	spoolClosed = true
 }
 
 func envOr(k, fallback string) string {

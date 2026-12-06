@@ -119,16 +119,25 @@ func main() {
 		logger.Error("failed to initialize usage spool", "error", err)
 		os.Exit(1)
 	}
-	defer spool.Close()
+	spoolClosed := false
+	defer func() {
+		if !spoolClosed {
+			if closeErr := spool.Close(); closeErr != nil {
+				logger.Error("failed to close usage spool", "error", closeErr)
+			}
+		}
+	}()
 	reporter := usage.NewReporter(spool, ctrlClient, gatewayID, nodeEpoch, 500, 500*time.Millisecond)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	repCtx, repCancel := context.WithCancel(context.Background())
+	defer repCancel()
 
 	_ = verifier.RefreshJWKS(ctx)
 	verifier.StartRefreshLoop(ctx, 30*time.Second)
 	ctrlClient.Start(ctx)
-	go reporter.Run(ctx)
+	go reporter.Run(repCtx)
 
 	enf := enforcer.NewEnforcer(
 		verifier,
@@ -176,8 +185,16 @@ func main() {
 	<-ctx.Done()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	ctrlClient.ReleaseAllActiveLeases(shutdownCtx)
 	_ = srv.Shutdown(shutdownCtx)
+	ctrlClient.ReleaseAllActiveLeases(shutdownCtx)
+	repCancel()
+	if flushErr := reporter.WaitFlush(shutdownCtx); flushErr != nil {
+		logger.Warn("final usage spool flush incomplete on shutdown; critical records remain durable on disk", "error", flushErr)
+	}
+	if closeErr := spool.Close(); closeErr != nil {
+		logger.Error("failed to close usage spool on shutdown", "error", closeErr)
+	}
+	spoolClosed = true
 }
 
 func runSidecarHealthcheck(listenAddr, httpTLSCert, httpTLSKey, httpClientCA, trustCA string) error {

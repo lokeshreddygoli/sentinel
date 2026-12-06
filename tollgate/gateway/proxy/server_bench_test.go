@@ -105,7 +105,10 @@ func setupBenchGateway(b *testing.B, quotaLimit int64) (http.Handler, string, fu
 		b.Fatal(err)
 	}
 
-	return srv.Handler(), "Bearer " + jwtStr, upstream.Close
+	return srv.Handler(), "Bearer " + jwtStr, func() {
+		_ = spool.Close()
+		upstream.Close()
+	}
 }
 
 func BenchmarkProxyAllow200WithSpool(b *testing.B) {

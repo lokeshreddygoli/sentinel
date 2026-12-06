@@ -88,10 +88,21 @@ if ! docker compose "${COMPOSE_ARGS[@]}" pull --policy missing postgres promethe
 fi
 
 echo "Building candidate release images (${CAND_SUFFIX})..."
-if ! docker compose "${COMPOSE_ARGS[@]}" --profile sidecar build arbiter upstream tollgate-1 tollgate-sidecar; then
-  cleanup_candidates
-  echo "ERROR: Docker image build failed." >&2
-  exit 1
+if [[ -n "${BUILD_NETWORK:-}" ]]; then
+  if ! (docker build --network="$BUILD_NETWORK" -f arbiter/Dockerfile -t "$ARBITER_IMAGE" . && \
+        docker build --network="$BUILD_NETWORK" --target gateway -f tollgate/Dockerfile -t "$TOLLGATE_GATEWAY_IMAGE" tollgate && \
+        docker build --network="$BUILD_NETWORK" --target sidecar -f tollgate/Dockerfile -t "$TOLLGATE_SIDECAR_IMAGE" tollgate && \
+        docker build --network="$BUILD_NETWORK" --target testserver -f tollgate/Dockerfile -t "$UPSTREAM_IMAGE" tollgate); then
+    cleanup_candidates
+    echo "ERROR: Docker image build failed." >&2
+    exit 1
+  fi
+else
+  if ! docker compose "${COMPOSE_ARGS[@]}" --profile sidecar build arbiter upstream tollgate-1 tollgate-sidecar; then
+    cleanup_candidates
+    echo "ERROR: Docker image build failed." >&2
+    exit 1
+  fi
 fi
 
 ARBITER_IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$ARBITER_IMAGE")

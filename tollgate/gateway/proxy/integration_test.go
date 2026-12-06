@@ -196,6 +196,7 @@ func TestVerticalSliceGatewayEndToEndEnforcementAndUsageReporting(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer spool.Close()
 	reporter := usage.NewReporter(spool, ctrl, "tollgate-test-1", 100, 10, 100*time.Millisecond)
 
 	if err := ctrl.RegisterGateway(context.Background()); err != nil {
