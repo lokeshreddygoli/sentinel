@@ -2,6 +2,7 @@ package usage
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	sentinelv1 "github.com/sentinel-platform/sentinel/tollgate/gen/sentinel/v1"
 )
@@ -52,6 +54,7 @@ type faultInjectFile struct {
 	inner       spoolFile
 	onWrite     func(p []byte) error
 	onSync      func() error
+	onTruncate  func(size int64) error
 	onClose     func() error
 	writeCounts *atomic.Int64
 	syncCounts  *atomic.Int64
@@ -81,7 +84,14 @@ func (f *faultInjectFile) Sync() error {
 	return f.inner.Sync()
 }
 
-func (f *faultInjectFile) Truncate(size int64) error  { return f.inner.Truncate(size) }
+func (f *faultInjectFile) Truncate(size int64) error {
+	if f.onTruncate != nil {
+		if err := f.onTruncate(size); err != nil {
+			return err
+		}
+	}
+	return f.inner.Truncate(size)
+}
 func (f *faultInjectFile) Stat() (os.FileInfo, error) { return f.inner.Stat() }
 func (f *faultInjectFile) Close() error {
 	err := f.inner.Close()
@@ -278,7 +288,7 @@ func TestSpoolHandlesDiskErrorsCorruptCheckpointDuplicateAcksAndConcurrency(t *t
 
 	// 3. Compaction failure retains queue state safely; duplicate ack stays idempotent.
 	dir := t.TempDir()
-	s, err := NewSpool(dir, "gw-comp", 2, 64*1024, true)
+	s, err := NewSpool(dir, "gw-comp", 2, 768, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -520,14 +530,18 @@ func TestAbruptProcessTerminationSurvivesMoreThanEightPendingAndDeduplicates(t *
 	}
 }
 
-// Regression test verifying durable group commit:
-// 1. Concurrent critical appends coalesce into fewer fsync calls than total critical appends.
-// 2. Every critical append waits for fsync before returning.
-// 3. Delayed sync holds callers until sync completes and does not drop records.
+// Regression test verifying durable group commit using deterministic synchronization barriers:
+//  1. A leader enters Sync() after Write() and blocks on a barrier channel; zero callers are acked before Sync() completes.
+//  2. Concurrent followers coalesce into the next active batch, execute a single Write(), block in Sync(), and
+//     cannot return from Append until Sync() succeeds.
 func TestDurableGroupCommitBatchingAndSyncBeforeAck(t *testing.T) {
 	dir := t.TempDir()
 	var writeCount atomic.Int64
 	var syncCount atomic.Int64
+	var syncCompleted atomic.Int64
+
+	syncEntered := make(chan int64, 16)
+	syncRelease := make(chan struct{}, 16)
 
 	hooks := ioHooks{
 		openAppend: func(path string) (spoolFile, error) {
@@ -540,8 +554,9 @@ func TestDurableGroupCommitBatchingAndSyncBeforeAck(t *testing.T) {
 				writeCounts: &writeCount,
 				syncCounts:  &syncCount,
 				onSync: func() error {
-					// Simulate realistic fsync latency (~4ms) so concurrent callers coalesce.
-					time.Sleep(4 * time.Millisecond)
+					seq := syncCount.Load()
+					syncEntered <- seq
+					<-syncRelease
 					return nil
 				},
 			}, nil
@@ -555,58 +570,146 @@ func TestDurableGroupCommitBatchingAndSyncBeforeAck(t *testing.T) {
 	}
 	defer sp.Close()
 
-	const workers = 24
-	const perWorker = 8
-	const total = workers * perWorker
+	type appendResult struct {
+		id  int
+		err error
+	}
+	ackedCh := make(chan appendResult, 64)
 
-	var ackedCount atomic.Int64
-	var wg sync.WaitGroup
-	startGate := make(chan struct{})
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			<-startGate
-			for i := 0; i < perWorker; i++ {
-				err := sp.Append(EventRecord{
-					TenantID:   "t-gc",
-					Cost:       1,
-					Allowed:    true,
-					StatusCode: 200,
-					Critical:   true,
-					RequestID:  fmt.Sprintf("w%d-%d", id, i),
-				})
-				if err != nil {
-					t.Errorf("Append failed: %v", err)
-					return
-				}
-				// Verify syncCount has already advanced when Append returns!
-				if syncCount.Load() < 1 {
-					t.Errorf("critical Append returned before any Sync() completed")
-					return
-				}
-				ackedCount.Add(1)
+	// 1. Start batch-1 leader and block deterministically inside Sync() AFTER Write().
+	go func() {
+		err := sp.Append(EventRecord{
+			TenantID: "t-gc", Cost: 1, Allowed: true, StatusCode: 200, Critical: true, RequestID: "leader-1",
+		})
+		if err == nil && syncCompleted.Load() < 1 {
+			t.Errorf("batch-1 leader acknowledged before syncCompleted advanced")
+		}
+		ackedCh <- appendResult{id: 0, err: err}
+	}()
+
+	select {
+	case seq := <-syncEntered:
+		if seq != 1 {
+			t.Fatalf("expected sync #1, got %d", seq)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for batch-1 leader to enter Sync()")
+	}
+
+	// Leader has already called Write() and is blocked inside Sync().
+	// Verify zero records have been acknowledged yet.
+	select {
+	case res := <-ackedCh:
+		t.Fatalf("critical Append returned before Sync() completed: %+v", res)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// 2. While batch-1 is blocked inside Sync(), enqueue 24 concurrent callers into batch-2.
+	const followers = 24
+	for i := 1; i <= followers; i++ {
+		id := i
+		go func() {
+			err := sp.Append(EventRecord{
+				TenantID:   "t-gc",
+				Cost:       1,
+				Allowed:    true,
+				StatusCode: 200,
+				Critical:   true,
+				RequestID:  fmt.Sprintf("follower-%d", id),
+			})
+			if err == nil && syncCompleted.Load() < 2 {
+				t.Errorf("follower %d acknowledged before batch-2 Sync() completed (syncCompleted=%d)", id, syncCompleted.Load())
 			}
-		}(w)
+			ackedCh <- appendResult{id: id, err: err}
+		}()
 	}
-	close(startGate)
-	wg.Wait()
 
-	if ackedCount.Load() != total {
-		t.Fatalf("expected %d acked critical events, got %d", total, ackedCount.Load())
+	// Deterministically wait until all 24 batch-2 callers are queued in activeBatch (queuedBytes grows for all 24).
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		sp.mu.Lock()
+		b2Count := 0
+		if sp.activeBatch != nil {
+			b2Count = len(sp.activeBatch.reqs)
+		}
+		sp.mu.Unlock()
+		if b2Count == followers {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %d callers to coalesce into batch-2 (got %d)", followers, b2Count)
+		}
+		time.Sleep(1 * time.Millisecond)
 	}
+
+	// Confirm STILL zero acknowledgements while batch-1 Sync() is blocked.
+	select {
+	case res := <-ackedCh:
+		t.Fatalf("caller %d acknowledged before batch-1 Sync() released", res.id)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	// 3. Complete batch-1 Sync(): leader unblocks, and batch-2 enters Sync() after coalescing all 24 into ONE Write().
+	syncCompleted.Store(1)
+	syncRelease <- struct{}{}
+
+	select {
+	case res := <-ackedCh:
+		if res.err != nil || res.id != 0 {
+			t.Fatalf("unexpected batch-1 result: %+v", res)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for batch-1 leader ack")
+	}
+
+	select {
+	case seq := <-syncEntered:
+		if seq != 2 {
+			t.Fatalf("expected sync #2 for coalesced batch-2, got %d", seq)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for batch-2 leader to enter Sync()")
+	}
+
+	// Batch-2 Write() has ALREADY executed (writeCount == 2), and batch-2 is blocked inside Sync().
+	// Prove ZERO of the 24 batch-2 callers can be acknowledged before batch-2 Sync() finishes!
+	if writeCount.Load() != 2 {
+		t.Fatalf("expected exactly 2 Write() calls (batch-1 + coalesced batch-2), got %d", writeCount.Load())
+	}
+	select {
+	case res := <-ackedCh:
+		t.Fatalf("batch-2 caller %d acknowledged after Write() before Sync() completed!", res.id)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// 4. Release batch-2 Sync(): all 24 coalesced callers must now succeed.
+	syncCompleted.Store(2)
+	syncRelease <- struct{}{}
+
+	total := 1 + followers
+	for i := 0; i < followers; i++ {
+		select {
+		case res := <-ackedCh:
+			if res.err != nil {
+				t.Fatalf("batch-2 caller %d failed: %v", res.id, res.err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for batch-2 acknowledgements (%d/%d)", i, followers)
+		}
+	}
+
 	if sp.PendingCount() != total {
 		t.Fatalf("expected %d pending events, got %d", total, sp.PendingCount())
 	}
-	syncs := syncCount.Load()
-	if syncs == 0 || syncs >= total {
-		t.Fatalf("expected group commit batching (1 <= syncs < %d), got syncs=%d writes=%d", total, syncs, writeCount.Load())
+	if syncCount.Load() != 2 || writeCount.Load() != 2 {
+		t.Fatalf("expected exactly 2 group-commit Write+Sync cycles for %d records, got writes=%d syncs=%d",
+			total, writeCount.Load(), syncCount.Load())
 	}
 	if err := sp.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	// Reopen from disk without flush and verify all 192 records persisted with unique monotonic sequences 1..192
+	// Reopen from disk without flush and verify all 25 records persisted with unique monotonic sequences 1..25
 	reopened, err := NewSpool(dir, "gw-gc", 1, 16*1024*1024, true)
 	if err != nil {
 		t.Fatal(err)
@@ -849,5 +952,304 @@ func TestDelayedNetworkDoesNotBlockDiskPersistenceAndShutdownPreservesCriticalRe
 	defer reopened2.Close()
 	if reopened2.PendingCount() != 12 {
 		t.Fatalf("expected 12 critical records preserved on disk after unreachable-Arbiter shutdown, got %d", reopened2.PendingCount())
+	}
+}
+
+// Regression tests for appendEventJSON: guarantees valid RFC 8259 JSON round-tripping across
+// control characters (\a, \b, \f, \n, \r, \t, \v, NUL, \x1b), quotes, backslashes, HTML chars,
+// Unicode line separators, emojis, invalid UTF-8 bytes, and out-of-range timestamps.
+func TestAppendEventJSONRoundTripAllSupportedInputs(t *testing.T) {
+	baseTime := time.Date(2026, 12, 6, 18, 30, 45, 123456789, time.UTC)
+	cases := []struct {
+		name string
+		rec  EventRecord
+	}{
+		{
+			name: "control_chars_and_escapes",
+			rec: EventRecord{
+				EventID:       "ev-\x00-\a-\b-\f-\n-\r-\t-\v-\x1b-\x1f",
+				GatewayID:     `gw-"quoted"\slash/`,
+				NodeEpoch:     42,
+				SequenceNo:    7,
+				TenantID:      "<tenant>&\"1\"",
+				RouteID:       "route\u2028line\u2029sep",
+				PolicyID:      "pol-日本語-🚀",
+				LeaseID:       "lease\t\r\n",
+				Cost:          5,
+				Allowed:       true,
+				StatusCode:    200,
+				Critical:      true,
+				LatencyMicros: 987654,
+				OccurredAt:    baseTime,
+				TraceID:       "trace\x01\x02",
+				RequestID:     "req\\\"\x7f",
+			},
+		},
+		{
+			name: "invalid_utf8_bytes_replaced_validly",
+			rec: EventRecord{
+				EventID:    string([]byte{'e', 'v', '-', 0xff, 0xfe, 0x80}),
+				GatewayID:  "gw-utf8",
+				NodeEpoch:  1,
+				SequenceNo: 2,
+				TenantID:   string([]byte{'t', 0xc3, 0x28}),
+				OccurredAt: baseTime.In(time.FixedZone("IST", 5*3600+30*60)),
+				TraceID:    string([]byte{0xed, 0xa0, 0x80}),
+				RequestID:  "ok",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := appendEventJSON(nil, &tc.rec)
+			if err != nil {
+				t.Fatalf("appendEventJSON failed: %v", err)
+			}
+			if !json.Valid(raw) {
+				t.Fatalf("appendEventJSON emitted invalid JSON: %q", string(raw))
+			}
+			var decoded EventRecord
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatalf("json.Unmarshal failed on %q: %v", string(raw), err)
+			}
+			stdRaw, stdErr := json.Marshal(tc.rec)
+			if stdErr != nil {
+				t.Fatalf("json.Marshal failed: %v", stdErr)
+			}
+			if gotTrimmed := strings.TrimSpace(string(raw)); gotTrimmed != string(stdRaw) {
+				t.Fatalf("encoding parity mismatch with encoding/json:\n got: %s\nwant: %s", gotTrimmed, string(stdRaw))
+			}
+			var stdDecoded EventRecord
+			if err := json.Unmarshal(stdRaw, &stdDecoded); err != nil {
+				t.Fatalf("json.Unmarshal(stdRaw) failed: %v", err)
+			}
+			if decoded.EventID != stdDecoded.EventID || decoded.GatewayID != stdDecoded.GatewayID ||
+				decoded.TenantID != stdDecoded.TenantID || decoded.RouteID != stdDecoded.RouteID ||
+				decoded.PolicyID != stdDecoded.PolicyID || decoded.LeaseID != stdDecoded.LeaseID ||
+				decoded.NodeEpoch != stdDecoded.NodeEpoch || decoded.SequenceNo != stdDecoded.SequenceNo ||
+				decoded.Cost != stdDecoded.Cost || decoded.Allowed != stdDecoded.Allowed ||
+				decoded.StatusCode != stdDecoded.StatusCode || decoded.Critical != stdDecoded.Critical ||
+				decoded.LatencyMicros != stdDecoded.LatencyMicros || !decoded.OccurredAt.Equal(stdDecoded.OccurredAt) ||
+				decoded.TraceID != stdDecoded.TraceID || decoded.RequestID != stdDecoded.RequestID {
+				t.Fatalf("round-trip mismatch:\n got: %+v\nwant: %+v", decoded, stdDecoded)
+			}
+		})
+	}
+
+	// Out-of-range year must return an explicit error rather than emitting unparseable JSON.
+	badYear := EventRecord{
+		EventID:    "ev-bad-year",
+		GatewayID:  "gw-1",
+		NodeEpoch:  1,
+		SequenceNo: 1,
+		OccurredAt: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC),
+	}
+	if _, err := appendEventJSON(nil, &badYear); err == nil {
+		t.Fatal("expected appendEventJSON to reject out-of-range year 10000")
+	}
+}
+
+func FuzzAppendEventJSON(f *testing.F) {
+	f.Add("ev-1", "gw-1", int64(1), int64(1), "t1", "r1", "p1", "l1", int64(1), true, int32(200), true, int64(10), int64(1765000000), "tr", "rq")
+	f.Add("a\x00\a\v\x1b\"", "gw\\/\b\f\n\r\t", int64(-5), int64(999), "<>&\u2028\u2029", string([]byte{0xff, 0xfe}), "p", "l", int64(0), false, int32(429), false, int64(0), int64(0), "", "")
+	f.Fuzz(func(t *testing.T, eventID, gwID string, epoch, seq int64, tenantID, routeID, policyID, leaseID string, cost int64, allowed bool, status int32, critical bool, lat int64, unixSec int64, traceID, reqID string) {
+		// Clamp unix seconds into valid [0001, 9999] RFC3339 range unless testing rejection.
+		ts := time.Unix(unixSec%(253402300799), 0).UTC()
+		if ts.Year() < 0 {
+			ts = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		}
+		rec := EventRecord{
+			EventID:       eventID,
+			GatewayID:     gwID,
+			NodeEpoch:     epoch,
+			SequenceNo:    seq,
+			TenantID:      tenantID,
+			RouteID:       routeID,
+			PolicyID:      policyID,
+			LeaseID:       leaseID,
+			Cost:          cost,
+			Allowed:       allowed,
+			StatusCode:    status,
+			Critical:      critical,
+			LatencyMicros: lat,
+			OccurredAt:    ts,
+			TraceID:       traceID,
+			RequestID:     reqID,
+		}
+		raw, err := appendEventJSON(nil, &rec)
+		if err != nil {
+			t.Fatalf("unexpected error for valid year %d: %v", ts.Year(), err)
+		}
+		if !json.Valid(raw) {
+			t.Fatalf("emitted invalid JSON %q", string(raw))
+		}
+		var out EventRecord
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("json.Unmarshal failed: %v (raw=%q)", err, string(raw))
+		}
+		if utf8.ValidString(eventID) && out.EventID != eventID {
+			t.Fatalf("EventID mismatch: got %q want %q", out.EventID, eventID)
+		}
+		if utf8.ValidString(gwID) && out.GatewayID != gwID {
+			t.Fatalf("GatewayID mismatch: got %q want %q", out.GatewayID, gwID)
+		}
+		if out.NodeEpoch != epoch || out.SequenceNo != seq || out.Cost != cost ||
+			out.Allowed != allowed || out.StatusCode != status || out.Critical != critical ||
+			out.LatencyMicros != lat || !out.OccurredAt.Equal(ts) {
+			t.Fatalf("scalar field mismatch: got %+v want %+v", out, rec)
+		}
+	})
+}
+
+// Regression test proving failed rollback/truncation errors are propagated, storage is marked
+// unhealthy, and all subsequent operations fail closed.
+func TestFailedRollbackTruncationMarksStorageUnhealthyAndFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	var failSync atomic.Bool
+	var failTruncate atomic.Bool
+
+	hooks := ioHooks{
+		openAppend: func(path string) (spoolFile, error) {
+			f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
+			if err != nil {
+				return nil, err
+			}
+			return &faultInjectFile{
+				inner: f,
+				onSync: func() error {
+					if failSync.Load() {
+						return errors.New("simulated EIO fsync error")
+					}
+					return nil
+				},
+				onTruncate: func(int64) error {
+					if failTruncate.Load() {
+						return errors.New("simulated EIO truncate rollback error")
+					}
+					return nil
+				},
+			}, nil
+		},
+		writeFileAtomic: writeFileAtomic,
+	}
+
+	sp, err := newSpoolWithHooks(dir, "gw-rb", 1, 1024*1024, true, hooks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sp.Healthy() {
+		t.Fatal("expected new spool to be healthy")
+	}
+
+	// Seed 1 good critical record
+	if err := sp.Append(EventRecord{TenantID: "t1", Cost: 1, Allowed: true, StatusCode: 200, Critical: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Inject BOTH fsync failure and rollback Truncate failure
+	failSync.Store(true)
+	failTruncate.Store(true)
+	err = sp.Append(EventRecord{TenantID: "t1", Cost: 1, Allowed: true, StatusCode: 200, Critical: true})
+	if err == nil {
+		t.Fatal("expected Append to return error when sync and rollback truncate both fail")
+	}
+	if !strings.Contains(err.Error(), "rollback truncate failed") {
+		t.Fatalf("expected rollback truncation error to be propagated, got: %v", err)
+	}
+	if sp.Healthy() {
+		t.Fatal("expected spool to be marked unhealthy after failed rollback truncation")
+	}
+	if sp.HealthError() == nil {
+		t.Fatal("expected HealthError() to be non-nil")
+	}
+
+	// Clear injected disk faults: spool MUST remain unhealthy and fail closed!
+	failSync.Store(false)
+	failTruncate.Store(false)
+	err2 := sp.Append(EventRecord{TenantID: "t1", Cost: 1, Allowed: true, StatusCode: 200, Critical: true})
+	if !errors.Is(err2, ErrSpoolUnhealthy) {
+		t.Fatalf("expected subsequent Append to fail closed with ErrSpoolUnhealthy, got: %v", err2)
+	}
+	if errSync := sp.SyncIfDirty(true); !errors.Is(errSync, ErrSpoolUnhealthy) {
+		t.Fatalf("expected SyncIfDirty to fail closed with ErrSpoolUnhealthy, got: %v", errSync)
+	}
+	if sp.PendingCount() != 1 {
+		t.Fatalf("expected failed batch not to enter pending, got %d", sp.PendingCount())
+	}
+	if errClose := sp.Close(); !errors.Is(errClose, ErrSpoolUnhealthy) {
+		t.Fatalf("expected Close on unhealthy spool to surface ErrSpoolUnhealthy, got: %v", errClose)
+	}
+}
+
+// Regression test verifying non-critical (429) events never block behind an active critical fsync,
+// while still being drained by SyncIfDirty and FlushOnce.
+func TestNonCriticalEventsDoNotBlockBehindCriticalFsync(t *testing.T) {
+	dir := t.TempDir()
+	inSync := make(chan struct{}, 4)
+	releaseSync := make(chan struct{})
+
+	hooks := ioHooks{
+		openAppend: func(path string) (spoolFile, error) {
+			f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
+			if err != nil {
+				return nil, err
+			}
+			return &faultInjectFile{
+				inner: f,
+				onSync: func() error {
+					select {
+					case inSync <- struct{}{}:
+					default:
+					}
+					<-releaseSync
+					return nil
+				},
+			}, nil
+		},
+		writeFileAtomic: writeFileAtomic,
+	}
+
+	sp, err := newSpoolWithHooks(dir, "gw-nc", 1, 4*1024*1024, true, hooks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sp.Close()
+
+	critDone := make(chan error, 1)
+	go func() {
+		critDone <- sp.Append(EventRecord{TenantID: "t1", Cost: 1, Allowed: true, StatusCode: 200, Critical: true})
+	}()
+	<-inSync
+
+	// While critical fsync is blocked, 50 non-critical (429) appends must complete without blocking.
+	doneNonCrit := make(chan error, 1)
+	go func() {
+		for i := 0; i < 50; i++ {
+			if err := sp.Append(EventRecord{TenantID: "t1", Cost: 0, Allowed: false, StatusCode: 429, Critical: false}); err != nil {
+				doneNonCrit <- err
+				return
+			}
+		}
+		doneNonCrit <- nil
+	}()
+	select {
+	case err := <-doneNonCrit:
+		if err != nil {
+			t.Fatalf("non-critical Append failed: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("non-critical 429 Append blocked behind critical fsync")
+	}
+
+	close(releaseSync)
+	if err := <-critDone; err != nil {
+		t.Fatalf("critical Append failed: %v", err)
+	}
+	if err := sp.SyncIfDirty(true); err != nil {
+		t.Fatalf("SyncIfDirty failed: %v", err)
+	}
+	if sp.PendingCount() != 51 {
+		t.Fatalf("expected 51 pending records (1 critical + 50 non-critical), got %d", sp.PendingCount())
 	}
 }

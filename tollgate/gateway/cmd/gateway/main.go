@@ -209,6 +209,7 @@ func main() {
 		AllowPrivateUpstream: strings.EqualFold(os.Getenv("ALLOW_PRIVATE_UPSTREAMS"), "true"),
 		ActiveBucketsFn:      engine.ActiveBucketCount,
 		SpoolUtilizationFn:   spool.UtilizationRatio,
+		SpoolHealthyFn:       spool.Healthy,
 		AlivePeersFn:         alivePeersFn,
 	}, logger)
 

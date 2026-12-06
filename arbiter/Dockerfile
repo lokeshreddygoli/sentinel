@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Build context must be repository root so arbiter/common can access proto/.
-FROM eclipse-temurin:21-jdk AS builder
+FROM eclipse-temurin:21-jdk@sha256:c861c938f5ca89b5f2c22ac53d1dc270a1b029bace4fbccb6aa7966d569656d0 AS builder
 WORKDIR /workspace
 
 COPY proto ./proto
@@ -23,7 +23,7 @@ COPY arbiter/application/src ./arbiter/application/src
 WORKDIR /workspace/arbiter
 RUN chmod +x ./gradlew && ./gradlew :application:bootJar --no-daemon -x test
 
-FROM eclipse-temurin:21-jre-alpine
+FROM eclipse-temurin:21-jre-alpine@sha256:5d7689f47d670aca766b9503a70bccc2d73b4eb9221ae8f714ae958313c4ce70
 RUN addgroup -g 10001 -S sentinel && adduser -u 10001 -S sentinel -G sentinel
 WORKDIR /app
 

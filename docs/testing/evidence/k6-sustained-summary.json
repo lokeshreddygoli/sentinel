@@ -1,0 +1,179 @@
+{
+  "metrics": {
+    "sentinel_unexpected_errors": {
+      "count": 0,
+      "rate": 0,
+      "thresholds": {
+        "count==0": false
+      }
+    },
+    "http_req_duration{expected_response:true}": {
+      "p(90)": 18.517356499999998,
+      "p(95)": 22.00477525,
+      "p(99)": 38.75463125000008,
+      "avg": 12.034532770781315,
+      "min": 3.256189,
+      "med": 10.422958000000001,
+      "max": 578.310252
+    },
+    "vus_max": {
+      "value": 40,
+      "min": 40,
+      "max": 40
+    },
+    "http_req_failed": {
+      "fails": 12006,
+      "passes": 0,
+      "value": 0
+    },
+    "sentinel_upstream_success_rate": {
+      "passes": 12001,
+      "fails": 0,
+      "value": 1
+    },
+    "http_req_blocked": {
+      "max": 14.495304,
+      "p(90)": 0.016775,
+      "p(95)": 0.01994675,
+      "p(99)": 0.07257470000000038,
+      "avg": 0.01734659536898222,
+      "min": 0.001939,
+      "med": 0.009952
+    },
+    "http_req_sending": {
+      "min": 0.005545,
+      "med": 0.0710465,
+      "max": 2.749021,
+      "p(90)": 0.14439950000000001,
+      "p(95)": 0.17733725,
+      "p(99)": 0.25308695000000014,
+      "avg": 0.08044221480926193
+    },
+    "data_received": {
+      "count": 8673647,
+      "rate": 136255.1387389803
+    },
+    "sentinel_allowed_200": {
+      "count": 12001,
+      "rate": 188.52484082030344
+    },
+    "sentinel_allowed_duration_ms": {
+      "p(95)": 21.910527,
+      "p(99)": 37.704931,
+      "avg": 11.95595385501212,
+      "min": 3.256189,
+      "med": 10.41992,
+      "max": 578.310252,
+      "p(90)": 18.502485
+    },
+    "iterations": {
+      "count": 12001,
+      "rate": 188.52484082030344
+    },
+    "vus": {
+      "value": 5,
+      "min": 0,
+      "max": 6
+    },
+    "http_reqs": {
+      "count": 12006,
+      "rate": 188.60338629185594
+    },
+    "http_req_connecting": {
+      "avg": 0.003787245127436283,
+      "min": 0,
+      "med": 0,
+      "max": 8.606014,
+      "p(90)": 0,
+      "p(95)": 0,
+      "p(99)": 0
+    },
+    "http_req_tls_handshaking": {
+      "min": 0,
+      "med": 0,
+      "max": 0,
+      "p(90)": 0,
+      "p(95)": 0,
+      "p(99)": 0,
+      "avg": 0
+    },
+    "http_req_receiving": {
+      "p(95)": 0.36800125,
+      "p(99)": 0.5115571500000008,
+      "avg": 0.1823861012826919,
+      "min": 0.015869,
+      "med": 0.1568195,
+      "max": 9.867248,
+      "p(90)": 0.30608599999999997
+    },
+    "http_req_waiting": {
+      "p(95)": 21.6201275,
+      "p(99)": 38.674150150000145,
+      "avg": 11.771704454689301,
+      "min": 3.066969,
+      "med": 10.169927999999999,
+      "max": 577.985542,
+      "p(90)": 18.200378999999998
+    },
+    "http_req_duration": {
+      "p(95)": 22.00477525,
+      "p(99)": 38.75463125000008,
+      "avg": 12.034532770781315,
+      "min": 3.256189,
+      "med": 10.422958000000001,
+      "max": 578.310252,
+      "p(90)": 18.517356499999998,
+      "thresholds": {
+        "p(95)<25": false,
+        "p(99)<75": false
+      }
+    },
+    "checks": {
+      "passes": 24002,
+      "fails": 0,
+      "value": 1
+    },
+    "iteration_duration": {
+      "max": 130.100301,
+      "p(90)": 19.082552,
+      "p(95)": 22.438939,
+      "p(99)": 37.583041,
+      "avg": 12.149834603533082,
+      "min": 3.540878,
+      "med": 10.81197
+    },
+    "data_sent": {
+      "count": 11203571,
+      "rate": 175997.95345337622
+    }
+  },
+  "setup_data": {
+    "routeId": "d7957a80-2dc1-4ab8-a7aa-d9be6eb24b93",
+    "tenantId": "e39e0eb0-c90f-4fc4-873a-0fc9de41d307",
+    "accessToken": "[REDACTED]",
+    "policyId": "24a22ffb-3719-4ebb-a4c5-d2796dc661be",
+    "quotaLimit": 100000
+  },
+  "root_group": {
+    "name": "",
+    "path": "",
+    "id": "d41d8cd98f00b204e9800998ecf8427e",
+    "groups": {},
+    "checks": {
+      "status is 200 or 429": {
+        "name": "status is 200 or 429",
+        "path": "::status is 200 or 429",
+        "id": "66b4fc05285fc67bfe6d7a6e21342225",
+        "passes": 12001,
+        "fails": 0
+      },
+      "has X-RateLimit-Limit header": {
+        "name": "has X-RateLimit-Limit header",
+        "path": "::has X-RateLimit-Limit header",
+        "id": "170ee30c40dfe4e7075c6b85e890ab9b",
+        "passes": 12001,
+        "fails": 0
+      }
+    }
+  }
+}

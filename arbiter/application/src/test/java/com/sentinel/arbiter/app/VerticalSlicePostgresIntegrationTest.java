@@ -46,6 +46,7 @@ import org.springframework.util.MultiValueMap;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.utility.DockerImageName;
 
 @Tag("integration")
 @Testcontainers
@@ -55,7 +56,10 @@ class VerticalSlicePostgresIntegrationTest {
 
   @Container
   static final PostgreSQLContainer<?> POSTGRES =
-      new PostgreSQLContainer<>("postgres:16-alpine")
+      new PostgreSQLContainer<>(
+              DockerImageName.parse(
+                      "postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d")
+                  .asCompatibleSubstituteFor("postgres"))
           .withDatabaseName("sentinel")
           .withUsername("sentinel")
           .withPassword("sentinel-test");

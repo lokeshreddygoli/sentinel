@@ -27,13 +27,22 @@ TOLLGATE_SIDECAR_IMAGE_ID=""
 UPSTREAM_IMAGE_ID=""
 SIDECAR_ENABLED="false"
 
-if [[ -n "$ROLLBACK_TAG" ]]; then
-  case "$ROLLBACK_TAG" in
-    latest|dev-local)
-      echo "ERROR: Refusing mutable rollback tag '$ROLLBACK_TAG'." >&2
+validate_immutable_tag() {
+  local tag="${1:-}"
+  case "$tag" in
+    ""|latest|dev|dev-local|local|main|master|edge|nightly|stable|canary|head|snapshot|test|*-dev|*-local)
+      echo "ERROR: Refusing mutable rollback tag '$tag'." >&2
       exit 1
       ;;
   esac
+  if [[ ! "$tag" =~ ^(v?[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?|sha-[0-9a-fA-F]{7,}(-[0-9A-Za-z._-]+)?|(rel|demo|ci)-[0-9A-Za-z._-]+)$ ]]; then
+    echo "ERROR: Rollback tag '$tag' must be version-based or SHA-based." >&2
+    exit 1
+  fi
+}
+
+if [[ -n "$ROLLBACK_TAG" ]]; then
+  validate_immutable_tag "$ROLLBACK_TAG"
   RELEASE_RECORD="$STATE_DIR/releases/${ROLLBACK_TAG}.env"
   if [[ ! -f "$RELEASE_RECORD" ]]; then
     echo "ERROR: Unknown rollback target '${ROLLBACK_TAG}': verified release record not found at ${RELEASE_RECORD}." >&2
@@ -63,12 +72,7 @@ else
   exit 1
 fi
 
-case "${SENTINEL_IMAGE_TAG:-}" in
-  ""|latest|dev-local)
-    echo "ERROR: Invalid or mutable tag '${SENTINEL_IMAGE_TAG:-}' in release metadata." >&2
-    exit 1
-    ;;
-esac
+validate_immutable_tag "${SENTINEL_IMAGE_TAG:-}"
 
 # Validate caller Compose overrides against the release metadata so snapshots stay compatible.
 if [[ -n "$CALLER_COMPOSE_FILE" && "$CALLER_COMPOSE_FILE" != "${COMPOSE_FILE:-}" ]]; then

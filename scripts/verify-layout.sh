@@ -25,6 +25,7 @@ required_paths=(
   "tests/chaos"
   "tests/performance"
   ".github/workflows"
+  "docs"
   "scripts"
 )
 

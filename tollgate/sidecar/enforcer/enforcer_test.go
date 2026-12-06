@@ -22,6 +22,13 @@ type failingUsageSink struct {
 
 func (f failingUsageSink) Record(usage.EventRecord) error { return f.err }
 
+type unhealthyUsageSink struct {
+	failingUsageSink
+	healthy bool
+}
+
+func (u unhealthyUsageSink) Healthy() bool { return u.healthy }
+
 func TestEnforcerRejectsCriticalUsagePersistenceErrorAndStalePolicy(t *testing.T) {
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -74,6 +81,13 @@ func TestEnforcerRejectsCriticalUsagePersistenceErrorAndStalePolicy(t *testing.T
 	out := enfFailIO.Authorize(RequestInput{Method: "GET", Path: "/api/orders", Authorization: "Bearer " + tokStr})
 	if out.Allowed || out.StatusCode != http.StatusServiceUnavailable || out.ErrorCode != "USAGE_PERSISTENCE_FAILED" {
 		t.Fatalf("defect 10 regression: expected 503 USAGE_PERSISTENCE_FAILED, got %+v", out)
+	}
+
+	// Unhealthy spool storage must fail closed immediately before consuming quota!
+	enfUnhealthy := NewEnforcer(verifier, cache, eng, nil, unhealthyUsageSink{healthy: false}, clk, WithMaxPolicyStaleness(5*time.Minute))
+	outUnhealthy := enfUnhealthy.Authorize(RequestInput{Method: "GET", Path: "/api/orders", Authorization: "Bearer " + tokStr})
+	if outUnhealthy.Allowed || outUnhealthy.StatusCode != http.StatusServiceUnavailable || outUnhealthy.ErrorCode != "USAGE_PERSISTENCE_FAILED" {
+		t.Fatalf("expected 503 USAGE_PERSISTENCE_FAILED on unhealthy storage, got %+v", outUnhealthy)
 	}
 
 	// Defect 16: Advance past max policy staleness -> fail closed with 503 POLICY_STALE!

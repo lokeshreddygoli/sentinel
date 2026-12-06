@@ -34,12 +34,34 @@ if [[ -z "${SENTINEL_IMAGE_TAG:-}" ]]; then
   fi
 fi
 
-case "$SENTINEL_IMAGE_TAG" in
-  latest|dev-local)
-    echo "ERROR: Refusing mutable image tag '$SENTINEL_IMAGE_TAG' for release deployment." >&2
+validate_immutable_tag() {
+  local tag="${1:-}"
+  case "$tag" in
+    ""|latest|dev|dev-local|local|main|master|edge|nightly|stable|canary|head|snapshot|test|*-dev|*-local)
+      echo "ERROR: Refusing mutable image tag '$tag' (immutable version or SHA tag required)." >&2
+      exit 1
+      ;;
+  esac
+  if [[ ! "$tag" =~ ^(v?[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?|sha-[0-9a-fA-F]{7,}(-[0-9A-Za-z._-]+)?|(rel|demo|ci)-[0-9A-Za-z._-]+)$ ]]; then
+    echo "ERROR: Image tag '$tag' must be version-based (e.g. v1.0.0, rel-...) or SHA-based (e.g. sha-<commit>)." >&2
     exit 1
-    ;;
-esac
+  fi
+}
+
+validate_immutable_image_ref() {
+  local ref="${1:-}"
+  if [[ "$ref" =~ @sha256:[0-9a-f]{64}$ ]]; then
+    return 0
+  fi
+  local last_seg="${ref##*/}"
+  if [[ "$last_seg" != *:* ]]; then
+    echo "ERROR: Image reference '$ref' must include an immutable version/SHA tag or @sha256 digest." >&2
+    exit 1
+  fi
+  validate_immutable_tag "${last_seg##*:}"
+}
+
+validate_immutable_tag "$SENTINEL_IMAGE_TAG"
 
 if [[ ! -f "$COMPOSE_FILE" ]]; then
   echo "ERROR: Compose file not found: $COMPOSE_FILE" >&2
@@ -64,6 +86,10 @@ FINAL_ARBITER_IMAGE="${ARBITER_IMAGE:-sentinel-arbiter:${SENTINEL_IMAGE_TAG}}"
 FINAL_GW_IMAGE="${TOLLGATE_GATEWAY_IMAGE:-sentinel-tollgate-gateway:${SENTINEL_IMAGE_TAG}}"
 FINAL_SIDECAR_IMAGE="${TOLLGATE_SIDECAR_IMAGE:-sentinel-tollgate-sidecar:${SENTINEL_IMAGE_TAG}}"
 FINAL_UPSTREAM_IMAGE="${UPSTREAM_IMAGE:-sentinel-upstream:${SENTINEL_IMAGE_TAG}}"
+validate_immutable_image_ref "$FINAL_ARBITER_IMAGE"
+validate_immutable_image_ref "$FINAL_GW_IMAGE"
+validate_immutable_image_ref "$FINAL_SIDECAR_IMAGE"
+validate_immutable_image_ref "$FINAL_UPSTREAM_IMAGE"
 
 RELEASES_DIR="$STATE_DIR/releases"
 mkdir -p "$STATE_DIR" "$RELEASES_DIR"

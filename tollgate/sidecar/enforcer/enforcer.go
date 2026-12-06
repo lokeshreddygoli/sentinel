@@ -23,6 +23,12 @@ type UsageSink interface {
 	Record(rec usage.EventRecord) error
 }
 
+// UsageHealthChecker is an optional interface implemented by durable usage sinks to report
+// whether underlying storage is healthy; when false, Enforcer fails closed.
+type UsageHealthChecker interface {
+	Healthy() bool
+}
+
 // RequestInput describes an incoming HTTP request requiring local enforcement.
 type RequestInput struct {
 	Method        string
@@ -132,6 +138,15 @@ func (e *Enforcer) Authorize(req RequestInput) Outcome {
 			ErrorCode:     "POLICY_STALE",
 			Message:       "Cached policy snapshot exceeded maximum allowed staleness without Arbiter sync",
 			RetryAfterSec: 2,
+		}
+	}
+	if hc, ok := e.usageSink.(UsageHealthChecker); ok && !hc.Healthy() {
+		return Outcome{
+			Allowed:       false,
+			StatusCode:    http.StatusServiceUnavailable,
+			ErrorCode:     "USAGE_PERSISTENCE_FAILED",
+			Message:       "Usage spool storage is unhealthy; failing closed",
+			RetryAfterSec: 1,
 		}
 	}
 

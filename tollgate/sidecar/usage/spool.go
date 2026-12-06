@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	sentinelv1 "github.com/sentinel-platform/sentinel/tollgate/gen/sentinel/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -23,6 +24,7 @@ import (
 var (
 	ErrSpoolFull          = errors.New("durable usage spool capacity exceeded")
 	ErrSpoolClosed        = errors.New("durable usage spool is closed")
+	ErrSpoolUnhealthy     = errors.New("durable usage spool storage is unhealthy")
 	ErrInvalidAckResponse = errors.New("invalid usage acknowledgement response from arbiter")
 	ErrCorruptCheckpoint  = errors.New("corrupt usage spool checkpoint")
 )
@@ -135,8 +137,9 @@ func NextNodeEpoch(spoolDir, gatewayID string) (int64, error) {
 // bounded capacity, atomic checkpoints, corruption quarantine/recovery, in-flight eviction
 // protection, retryable backoff, and event-ID acknowledgements.
 //
-// Lock ordering invariant: ioMu MUST ALWAYS be acquired before mu.
+// Lock ordering invariant: ckptMu -> ioMu -> mu.
 type Spool struct {
+	ckptMu                  sync.Mutex
 	ioMu                    sync.Mutex
 	mu                      sync.Mutex
 	filePath                string
@@ -158,11 +161,15 @@ type Spool struct {
 	retryAttempts           map[string]int
 	droppedNonCrit          int64
 	corruptedLinesRecovered int64
+	nonCritPendingBuf       bytes.Buffer
+	ioScratch               []byte
 	unsyncedNonCritBytes    int64
 	uncompactedAckedBytes   int64
 	lastSyncAt              time.Time
 	activeBatch             *commitBatch
 	closed                  bool
+	unhealthy               atomic.Bool
+	unhealthyErr            error
 	seqPrefix               string
 	hooks                   ioHooks
 }
@@ -245,24 +252,84 @@ func (s *Spool) closeAppendFileLocked() error {
 	return err
 }
 
-// SyncIfDirty synchronizes buffered non-critical writes to disk periodically or when forced.
-// Critical records are always synchronized via group commit prior to Append returning.
+// Healthy reports whether the spool's underlying disk storage is healthy and free of
+// unrecovered rollback/truncation or handle errors.
+func (s *Spool) Healthy() bool {
+	return !s.unhealthy.Load()
+}
+
+// HealthError returns the error that caused storage to be marked unhealthy, or nil if healthy.
+func (s *Spool) HealthError() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.unhealthyErr
+}
+
+func (s *Spool) markUnhealthyLocked(err error) {
+	if err == nil {
+		err = ErrSpoolUnhealthy
+	}
+	if s.unhealthyErr == nil {
+		s.unhealthyErr = err
+	}
+	s.unhealthy.Store(true)
+}
+
+func (s *Spool) markUnhealthy(err error) {
+	s.mu.Lock()
+	s.markUnhealthyLocked(err)
+	s.mu.Unlock()
+}
+
+// SyncIfDirty flushes buffered non-critical writes and synchronizes dirty non-critical data to disk
+// periodically or when forced. Critical records are always synchronized via group commit prior to Append returning.
 func (s *Spool) SyncIfDirty(force bool) error {
 	s.ioMu.Lock()
 	defer s.ioMu.Unlock()
 
 	s.mu.Lock()
+	if s.unhealthy.Load() {
+		err := fmt.Errorf("%w: %v", ErrSpoolUnhealthy, s.unhealthyErr)
+		s.mu.Unlock()
+		return err
+	}
 	closed := s.closed
-	dirty := s.unsyncedNonCritBytes > 0
+	dirty := s.unsyncedNonCritBytes > 0 || s.nonCritPendingBuf.Len() > 0
 	lastSync := s.lastSyncAt
+	if closed || s.file == nil || !dirty || (!force && time.Since(lastSync) < 50*time.Millisecond) {
+		s.mu.Unlock()
+		return nil
+	}
+	var nonCritData []byte
+	if n := s.nonCritPendingBuf.Len(); n > 0 {
+		if cap(s.ioScratch) < n {
+			s.ioScratch = make([]byte, n)
+		}
+		nonCritData = s.ioScratch[:n]
+		copy(nonCritData, s.nonCritPendingBuf.Bytes())
+		s.nonCritPendingBuf.Reset()
+	}
 	s.mu.Unlock()
 
-	if closed || s.file == nil || !dirty {
-		return nil
+	if len(nonCritData) > 0 {
+		prevSize := s.fileSize
+		if err := writeAll(s.file, nonCritData); err != nil {
+			baseErr := fmt.Errorf("write non-critical usage spool: %w", err)
+			if rbErr := s.rollbackFailedAppendLocked(prevSize); rbErr != nil {
+				combErr := fmt.Errorf("%w: rollback truncate failed: %w", baseErr, rbErr)
+				s.markUnhealthy(combErr)
+				return combErr
+			}
+			s.mu.Lock()
+			if !s.closed {
+				s.nonCritPendingBuf.Write(nonCritData)
+			}
+			s.mu.Unlock()
+			return baseErr
+		}
+		s.fileSize = prevSize + int64(len(nonCritData))
 	}
-	if !force && time.Since(lastSync) < 50*time.Millisecond {
-		return nil
-	}
+
 	if err := s.file.Sync(); err != nil {
 		return fmt.Errorf("sync usage spool: %w", err)
 	}
@@ -276,12 +343,18 @@ func (s *Spool) SyncIfDirty(force bool) error {
 // Close flushes pending non-critical disk writes, compacts any uncompacted acknowledged records,
 // persists the checkpoint, and closes the underlying spool file handle.
 func (s *Spool) Close() error {
+	s.ckptMu.Lock()
+	defer s.ckptMu.Unlock()
 	s.ioMu.Lock()
 	defer s.ioMu.Unlock()
 
 	s.mu.Lock()
 	if s.closed {
+		unhealthyErr := s.unhealthyErr
 		s.mu.Unlock()
+		if unhealthyErr != nil {
+			return fmt.Errorf("%w: %v", ErrSpoolUnhealthy, unhealthyErr)
+		}
 		return nil
 	}
 	s.closed = true
@@ -292,10 +365,19 @@ func (s *Spool) Close() error {
 		b.err = ErrSpoolClosed
 		close(b.done)
 	}
+	unhealthy := s.unhealthy.Load()
+	unhealthyErr := s.unhealthyErr
 	uncompacted := s.uncompactedAckedBytes
-	dirtyNonCrit := s.unsyncedNonCritBytes > 0
+	dirtyNonCrit := s.unsyncedNonCritBytes > 0 || s.nonCritPendingBuf.Len() > 0
+	var nonCritData []byte
+	if !unhealthy && s.nonCritPendingBuf.Len() > 0 {
+		nonCritData = make([]byte, s.nonCritPendingBuf.Len())
+		copy(nonCritData, s.nonCritPendingBuf.Bytes())
+		s.nonCritPendingBuf.Reset()
+	}
 	kept := make([]pendingEntry, len(s.pending))
 	copy(kept, s.pending)
+	nextSeq := s.nextSeq
 	s.mu.Unlock()
 
 	var firstErr error
@@ -305,19 +387,17 @@ func (s *Spool) Close() error {
 		}
 	}
 
-	if s.file != nil {
-		if dirtyNonCrit {
-			if err := s.file.Sync(); err != nil {
-				recordErr(fmt.Errorf("sync usage spool on close: %w", err))
-			} else {
-				s.mu.Lock()
-				s.unsyncedNonCritBytes = 0
-				s.lastSyncAt = time.Now()
-				s.mu.Unlock()
-			}
+	if unhealthy {
+		recordErr(fmt.Errorf("%w: %v", ErrSpoolUnhealthy, unhealthyErr))
+		if err := s.closeAppendFileLocked(); err != nil {
+			recordErr(fmt.Errorf("close usage spool: %w", err))
 		}
+		return firstErr
+	}
+
+	if s.file != nil {
 		if uncompacted > 0 && s.filePath != "" {
-			if err := s.persistCheckpointLocked(); err != nil {
+			if err := s.persistCheckpointForSeqLocked(nextSeq); err != nil {
 				recordErr(fmt.Errorf("persist spool checkpoint on close: %w", err))
 			} else {
 				newBytes, err := s.rewriteSpoolSliceLocked(kept)
@@ -327,6 +407,34 @@ func (s *Spool) Close() error {
 					s.mu.Lock()
 					s.pendingBytes = newBytes
 					s.uncompactedAckedBytes = 0
+					s.unsyncedNonCritBytes = 0
+					s.nonCritPendingBuf.Reset()
+					s.mu.Unlock()
+				}
+			}
+		} else if dirtyNonCrit {
+			if len(nonCritData) > 0 {
+				prevSize := s.fileSize
+				if err := writeAll(s.file, nonCritData); err != nil {
+					baseErr := fmt.Errorf("write usage spool on close: %w", err)
+					if rbErr := s.rollbackFailedAppendLocked(prevSize); rbErr != nil {
+						combErr := fmt.Errorf("%w: rollback truncate failed: %w", baseErr, rbErr)
+						s.markUnhealthy(combErr)
+						recordErr(combErr)
+					} else {
+						recordErr(baseErr)
+					}
+				} else {
+					s.fileSize = prevSize + int64(len(nonCritData))
+				}
+			}
+			if firstErr == nil {
+				if err := s.file.Sync(); err != nil {
+					recordErr(fmt.Errorf("sync usage spool on close: %w", err))
+				} else {
+					s.mu.Lock()
+					s.unsyncedNonCritBytes = 0
+					s.lastSyncAt = time.Now()
 					s.mu.Unlock()
 				}
 			}
@@ -470,7 +578,8 @@ func (s *Spool) prepareRecordLocked(rec EventRecord, seq int64) EventRecord {
 
 // Append assigns a monotonic sequence number and durably persists the record to the spool.
 // Critical records are written, flushed, and synchronized to stable storage via group commit
-// before Append returns nil; any write, flush, sync, or capacity failure is propagated.
+// before Append returns nil; any write, flush, sync, rollback, or capacity failure is propagated.
+// Non-critical records (e.g. 429 rejections) are buffered in memory without blocking on disk fsync.
 func (s *Spool) Append(rec EventRecord) error {
 	var stackBuf [512]byte
 
@@ -478,6 +587,11 @@ func (s *Spool) Append(rec EventRecord) error {
 	if s.closed {
 		s.mu.Unlock()
 		return ErrSpoolClosed
+	}
+	if s.unhealthy.Load() {
+		err := fmt.Errorf("%w: %v", ErrSpoolUnhealthy, s.unhealthyErr)
+		s.mu.Unlock()
+		return err
 	}
 
 	if !rec.Critical && s.maxBytes >= 1024*1024 && s.pendingBytes+s.queuedBytes >= s.maxBytes/4 {
@@ -487,7 +601,11 @@ func (s *Spool) Append(rec EventRecord) error {
 	}
 
 	preview := s.prepareRecordLocked(rec, s.nextSeq)
-	lineBytes := appendEventJSON(stackBuf[:0], &preview)
+	lineBytes, serErr := appendEventJSON(stackBuf[:0], &preview)
+	if serErr != nil {
+		s.mu.Unlock()
+		return serErr
+	}
 	lineLen := int64(len(lineBytes))
 
 	if s.pendingBytes+s.uncompactedAckedBytes+s.queuedBytes+lineLen > s.maxBytes {
@@ -523,10 +641,14 @@ func (s *Spool) Append(rec EventRecord) error {
 	}
 
 	s.nextSeq++
-	if s.filePath == "" {
+	if s.filePath == "" || !preview.Critical {
 		s.pending = append(s.pending, pendingEntry{rec: preview, byteSize: lineLen})
 		s.pendingBytes += lineLen
 		s.pendingCount.Store(int64(len(s.pending)))
+		if s.filePath != "" && !preview.Critical {
+			s.nonCritPendingBuf.Write(lineBytes)
+			s.unsyncedNonCritBytes += lineLen
+		}
 		s.mu.Unlock()
 		return nil
 	}
@@ -544,12 +666,20 @@ func (s *Spool) Append(rec EventRecord) error {
 func (s *Spool) appendSlowWithReclaim(rec EventRecord) error {
 	var stackBuf [512]byte
 
+	s.ckptMu.Lock()
+	defer s.ckptMu.Unlock()
 	s.ioMu.Lock()
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		s.ioMu.Unlock()
 		return ErrSpoolClosed
+	}
+	if s.unhealthy.Load() {
+		err := fmt.Errorf("%w: %v", ErrSpoolUnhealthy, s.unhealthyErr)
+		s.mu.Unlock()
+		s.ioMu.Unlock()
+		return err
 	}
 
 	if s.uncompactedAckedBytes > 0 {
@@ -568,10 +698,17 @@ func (s *Spool) appendSlowWithReclaim(rec EventRecord) error {
 		}
 		s.pendingBytes = newBytes
 		s.uncompactedAckedBytes = 0
+		s.unsyncedNonCritBytes = 0
+		s.nonCritPendingBuf.Reset()
 	}
 
 	preview := s.prepareRecordLocked(rec, s.nextSeq)
-	lineBytes := appendEventJSON(stackBuf[:0], &preview)
+	lineBytes, serErr := appendEventJSON(stackBuf[:0], &preview)
+	if serErr != nil {
+		s.mu.Unlock()
+		s.ioMu.Unlock()
+		return serErr
+	}
 	lineLen := int64(len(lineBytes))
 
 	if s.pendingBytes+s.queuedBytes+lineLen > s.maxBytes {
@@ -664,8 +801,41 @@ func (s *Spool) flushCommitBatchAsLeader(expected *commitBatch) error {
 }
 
 func (s *Spool) writeAndSyncBatchLocked(batch *commitBatch) error {
+	s.mu.Lock()
+	if s.unhealthy.Load() {
+		err := fmt.Errorf("%w: %v", ErrSpoolUnhealthy, s.unhealthyErr)
+		s.queuedBytes -= batch.totalBytes
+		batch.err = err
+		close(batch.done)
+		s.mu.Unlock()
+		return err
+	}
+	var nonCritLen int
+	if n := s.nonCritPendingBuf.Len(); n > 0 {
+		nonCritLen = n
+		totalLen := n + batch.buf.Len()
+		if cap(s.ioScratch) < totalLen {
+			s.ioScratch = make([]byte, totalLen)
+		}
+		copy(s.ioScratch[:n], s.nonCritPendingBuf.Bytes())
+		copy(s.ioScratch[n:totalLen], batch.buf.Bytes())
+		s.nonCritPendingBuf.Reset()
+	}
+	s.mu.Unlock()
+
+	restoreNonCrit := func() {
+		if nonCritLen > 0 {
+			s.mu.Lock()
+			if !s.closed {
+				s.nonCritPendingBuf.Write(s.ioScratch[:nonCritLen])
+			}
+			s.mu.Unlock()
+		}
+	}
+
 	if s.file == nil {
 		if err := s.openAppendFileLocked(); err != nil {
+			restoreNonCrit()
 			s.finishCommitBatch(batch, err)
 			return err
 		}
@@ -673,19 +843,34 @@ func (s *Spool) writeAndSyncBatchLocked(batch *commitBatch) error {
 
 	prevSize := s.fileSize
 	data := batch.buf.Bytes()
+	if nonCritLen > 0 {
+		data = s.ioScratch[:nonCritLen+len(data)]
+	}
 	if err := writeAll(s.file, data); err != nil {
-		_ = s.rollbackFailedAppendLocked(prevSize)
-		err = fmt.Errorf("write usage spool: %w", err)
-		s.finishCommitBatch(batch, err)
-		return err
+		baseErr := fmt.Errorf("write usage spool: %w", err)
+		if rbErr := s.rollbackFailedAppendLocked(prevSize); rbErr != nil {
+			combErr := fmt.Errorf("%w: rollback truncate failed: %w", baseErr, rbErr)
+			s.markUnhealthy(combErr)
+			s.finishCommitBatch(batch, combErr)
+			return combErr
+		}
+		restoreNonCrit()
+		s.finishCommitBatch(batch, baseErr)
+		return baseErr
 	}
 
 	if batch.syncNeeded {
 		if err := s.file.Sync(); err != nil {
-			_ = s.rollbackFailedAppendLocked(prevSize)
-			err = fmt.Errorf("sync usage spool: %w", err)
-			s.finishCommitBatch(batch, err)
-			return err
+			baseErr := fmt.Errorf("sync usage spool: %w", err)
+			if rbErr := s.rollbackFailedAppendLocked(prevSize); rbErr != nil {
+				combErr := fmt.Errorf("%w: rollback truncate failed: %w", baseErr, rbErr)
+				s.markUnhealthy(combErr)
+				s.finishCommitBatch(batch, combErr)
+				return combErr
+			}
+			restoreNonCrit()
+			s.finishCommitBatch(batch, baseErr)
+			return baseErr
 		}
 	}
 
@@ -743,23 +928,96 @@ func writeAll(f spoolFile, data []byte) error {
 	return nil
 }
 
-func appendEventJSON(b []byte, rec *EventRecord) []byte {
+const hexDigits = "0123456789abcdef"
+
+func appendJSONString(b []byte, s string) []byte {
+	b = append(b, '"')
+	start := 0
+	for i := 0; i < len(s); {
+		if c := s[i]; c < utf8.RuneSelf {
+			if htmlSafeNoEscape(c) {
+				i++
+				continue
+			}
+			if start < i {
+				b = append(b, s[start:i]...)
+			}
+			switch c {
+			case '\\', '"':
+				b = append(b, '\\', c)
+			case '\b':
+				b = append(b, `\b`...)
+			case '\f':
+				b = append(b, `\f`...)
+			case '\n':
+				b = append(b, `\n`...)
+			case '\r':
+				b = append(b, `\r`...)
+			case '\t':
+				b = append(b, `\t`...)
+			default:
+				// Encode all other control characters (< 0x20) and HTML-sensitive chars (<, >, &)
+				// using RFC 8259 \u00XX escapes matching Go's encoding/json.
+				b = append(b, `\u00`...)
+				b = append(b, hexDigits[c>>4], hexDigits[c&0xF])
+			}
+			i++
+			start = i
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			if start < i {
+				b = append(b, s[start:i]...)
+			}
+			b = append(b, `\ufffd`...)
+			i += size
+			start = i
+			continue
+		}
+		if r == '\u2028' || r == '\u2029' {
+			if start < i {
+				b = append(b, s[start:i]...)
+			}
+			b = append(b, `\u202`...)
+			b = append(b, hexDigits[r&0xF])
+			i += size
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(s) {
+		b = append(b, s[start:]...)
+	}
+	b = append(b, '"')
+	return b
+}
+
+func htmlSafeNoEscape(c byte) bool {
+	return c >= 0x20 && c != '"' && c != '\\' && c != '<' && c != '>' && c != '&'
+}
+
+func appendEventJSON(b []byte, rec *EventRecord) ([]byte, error) {
+	if y := rec.OccurredAt.Year(); y < 0 || y >= 10000 {
+		return nil, fmt.Errorf("invalid event occurredAt year %d: outside [0,9999]", y)
+	}
 	b = append(b, `{"eventId":`...)
-	b = strconv.AppendQuote(b, rec.EventID)
+	b = appendJSONString(b, rec.EventID)
 	b = append(b, `,"gatewayId":`...)
-	b = strconv.AppendQuote(b, rec.GatewayID)
+	b = appendJSONString(b, rec.GatewayID)
 	b = append(b, `,"nodeEpoch":`...)
 	b = strconv.AppendInt(b, rec.NodeEpoch, 10)
 	b = append(b, `,"sequenceNo":`...)
 	b = strconv.AppendInt(b, rec.SequenceNo, 10)
 	b = append(b, `,"tenantId":`...)
-	b = strconv.AppendQuote(b, rec.TenantID)
+	b = appendJSONString(b, rec.TenantID)
 	b = append(b, `,"routeId":`...)
-	b = strconv.AppendQuote(b, rec.RouteID)
+	b = appendJSONString(b, rec.RouteID)
 	b = append(b, `,"policyId":`...)
-	b = strconv.AppendQuote(b, rec.PolicyID)
+	b = appendJSONString(b, rec.PolicyID)
 	b = append(b, `,"leaseId":`...)
-	b = strconv.AppendQuote(b, rec.LeaseID)
+	b = appendJSONString(b, rec.LeaseID)
 	b = append(b, `,"cost":`...)
 	b = strconv.AppendInt(b, rec.Cost, 10)
 	b = append(b, `,"allowed":`...)
@@ -773,11 +1031,11 @@ func appendEventJSON(b []byte, rec *EventRecord) []byte {
 	b = append(b, `,"occurredAt":"`...)
 	b = rec.OccurredAt.AppendFormat(b, time.RFC3339Nano)
 	b = append(b, `","traceId":`...)
-	b = strconv.AppendQuote(b, rec.TraceID)
+	b = appendJSONString(b, rec.TraceID)
 	b = append(b, `,"requestId":`...)
-	b = strconv.AppendQuote(b, rec.RequestID)
+	b = appendJSONString(b, rec.RequestID)
 	b = append(b, "}\n"...)
-	return b
+	return b, nil
 }
 
 func (s *Spool) shedNonCriticalInMemoryLocked(needed int64) error {
@@ -804,6 +1062,8 @@ func (s *Spool) shedNonCriticalWithDiskLocked(needed int64) error {
 	s.pendingCount.Store(int64(len(kept)))
 	s.pendingBytes = newBytes
 	s.uncompactedAckedBytes = 0
+	s.unsyncedNonCritBytes = 0
+	s.nonCritPendingBuf.Reset()
 	s.droppedNonCrit += dropped
 	return nil
 }
@@ -862,6 +1122,8 @@ func (s *Spool) evictOldestNonInFlightWithDiskLocked() (bool, error) {
 			s.pendingCount.Store(int64(len(kept)))
 			s.pendingBytes = newBytes
 			s.uncompactedAckedBytes = 0
+			s.unsyncedNonCritBytes = 0
+			s.nonCritPendingBuf.Reset()
 			return true, nil
 		}
 	}
@@ -956,15 +1218,10 @@ func (s *Spool) AcknowledgeEvents(sentBatch []EventRecord, resp *sentinelv1.Repo
 
 	now := time.Now().UTC()
 
-	s.ioMu.Lock()
-	defer s.ioMu.Unlock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	for _, rec := range sentBatch {
 		delete(s.inFlight, rec.EventID)
 	}
-
 	for id := range retryableSet {
 		att := s.retryAttempts[id] + 1
 		if att > 8 {
@@ -977,46 +1234,64 @@ func (s *Spool) AcknowledgeEvents(sentBatch []EventRecord, resp *sentinelv1.Repo
 		}
 		s.retryAfter[id] = now.Add(delay)
 	}
-
 	if len(confirmed) == 0 {
+		s.mu.Unlock()
 		return nil
 	}
+	nextSeq := s.nextSeq
+	s.mu.Unlock()
 
-	kept := make([]pendingEntry, 0, len(s.pending))
-	ackedBytes := int64(0)
-	keptBytes := int64(0)
-	for _, entry := range s.pending {
-		if _, remove := confirmed[entry.rec.EventID]; remove {
-			ackedBytes += entry.byteSize
-			continue
-		}
-		kept = append(kept, entry)
-		keptBytes += entry.byteSize
-	}
-
-	// Persist monotonic sequence checkpoint BEFORE compacting confirmed records away from disk.
-	if err := s.persistCheckpointLocked(); err != nil {
+	// Persist monotonic sequence checkpoint outside ioMu so critical Append fsyncs are never
+	// stalled behind checkpoint syncs on a separate file.
+	s.ckptMu.Lock()
+	if err := s.persistCheckpointForSeqLocked(nextSeq); err != nil {
+		s.ckptMu.Unlock()
 		return fmt.Errorf("persist spool checkpoint: %w", err)
 	}
 
-	// Compact disk file immediately when empty, small, or when uncompacted acked bytes exceed the
-	// bounded threshold (capped at min(4 MiB, maxBytes/4)) so disk footprint stays bounded.
 	compactThreshold := int64(4 * 1024 * 1024)
 	if quarter := s.maxBytes / 4; quarter > 0 && quarter < compactThreshold {
 		compactThreshold = quarter
 	}
-	s.uncompactedAckedBytes += ackedBytes
-	if len(kept) == 0 || len(kept) <= 512 || s.uncompactedAckedBytes >= compactThreshold {
-		newBytes, err := s.rewriteSpoolSliceLocked(kept)
-		if err != nil {
-			return fmt.Errorf("compact usage spool: %w", err)
-		}
-		s.pendingBytes = newBytes
-		s.uncompactedAckedBytes = 0
-	} else {
-		s.pendingBytes = keptBytes
-	}
 
+	s.mu.Lock()
+	kept, ackedBytes, keptBytes := filterConfirmedEntries(s.pending, confirmed)
+	needCompact := s.filePath != "" && (s.uncompactedAckedBytes+ackedBytes >= compactThreshold)
+	if !needCompact {
+		s.uncompactedAckedBytes += ackedBytes
+		s.pending = kept
+		s.pendingBytes = keptBytes
+		s.pendingCount.Store(int64(len(kept)))
+		for id := range confirmed {
+			delete(s.retryAfter, id)
+			delete(s.retryAttempts, id)
+		}
+		s.mu.Unlock()
+		s.ckptMu.Unlock()
+		return nil
+	}
+	s.mu.Unlock()
+
+	// Compaction threshold reached: acquire ioMu -> mu in canonical lock order.
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+	defer s.ckptMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.unhealthy.Load() {
+		return fmt.Errorf("%w: %v", ErrSpoolUnhealthy, s.unhealthyErr)
+	}
+	kept, ackedBytes, _ = filterConfirmedEntries(s.pending, confirmed)
+	s.uncompactedAckedBytes += ackedBytes
+	newBytes, err := s.rewriteSpoolSliceLocked(kept)
+	if err != nil {
+		return fmt.Errorf("compact usage spool: %w", err)
+	}
+	s.pendingBytes = newBytes
+	s.uncompactedAckedBytes = 0
+	s.unsyncedNonCritBytes = 0
+	s.nonCritPendingBuf.Reset()
 	s.pending = kept
 	s.pendingCount.Store(int64(len(kept)))
 	for id := range confirmed {
@@ -1024,6 +1299,20 @@ func (s *Spool) AcknowledgeEvents(sentBatch []EventRecord, resp *sentinelv1.Repo
 		delete(s.retryAttempts, id)
 	}
 	return nil
+}
+
+func filterConfirmedEntries(entries []pendingEntry, confirmed map[string]struct{}) ([]pendingEntry, int64, int64) {
+	kept := make([]pendingEntry, 0, len(entries))
+	var ackedBytes, keptBytes int64
+	for _, entry := range entries {
+		if _, remove := confirmed[entry.rec.EventID]; remove {
+			ackedBytes += entry.byteSize
+			continue
+		}
+		kept = append(kept, entry)
+		keptBytes += entry.byteSize
+	}
+	return kept, ackedBytes, keptBytes
 }
 
 func (s *Spool) PendingCount() int {
@@ -1052,12 +1341,16 @@ func (s *Spool) CorruptedLinesRecovered() int64 {
 }
 
 func (s *Spool) persistCheckpointLocked() error {
+	return s.persistCheckpointForSeqLocked(s.nextSeq)
+}
+
+func (s *Spool) persistCheckpointForSeqLocked(nextSeq int64) error {
 	if s.checkpointPath == "" {
 		return nil
 	}
 	raw, err := json.Marshal(spoolCheckpoint{
 		NodeEpoch:    s.nodeEpoch,
-		NextSequence: s.nextSeq,
+		NextSequence: nextSeq,
 	})
 	if err != nil {
 		return err
@@ -1070,20 +1363,30 @@ func (s *Spool) rewriteSpoolSliceLocked(records []pendingEntry) (int64, error) {
 	buf := make([]byte, 0, len(records)*256)
 	for _, entry := range records {
 		before := len(buf)
-		buf = appendEventJSON(buf, &entry.rec)
+		var err error
+		buf, err = appendEventJSON(buf, &entry.rec)
+		if err != nil {
+			return 0, err
+		}
 		total += int64(len(buf) - before)
 	}
 	if s.filePath == "" {
 		return total, nil
 	}
 	if err := s.closeAppendFileLocked(); err != nil {
+		s.markUnhealthy(fmt.Errorf("close spool before compaction: %w", err))
 		return 0, err
 	}
 	if err := s.hooks.writeFileAtomic(s.filePath, buf); err != nil {
-		_ = s.openAppendFileLocked()
+		if openErr := s.openAppendFileLocked(); openErr != nil {
+			combErr := fmt.Errorf("%w: reopen spool failed: %w", err, openErr)
+			s.markUnhealthy(combErr)
+			return 0, combErr
+		}
 		return 0, err
 	}
 	if err := s.openAppendFileLocked(); err != nil {
+		s.markUnhealthy(fmt.Errorf("reopen compacted spool: %w", err))
 		return 0, err
 	}
 	s.fileSize = total
@@ -1184,6 +1487,11 @@ func (r *Reporter) Record(rec EventRecord) error {
 		}
 	}
 	return nil
+}
+
+// Healthy reports whether the underlying usage spool storage is healthy.
+func (r *Reporter) Healthy() bool {
+	return r.spool == nil || r.spool.Healthy()
 }
 
 // LastSyncError returns the most recent background non-critical disk synchronization error, if any.

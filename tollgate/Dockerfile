@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM golang:1.26-alpine AS builder
+FROM golang:1.26-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab AS builder
 WORKDIR /workspace
 
 COPY go.work go.work.sum ./
@@ -15,7 +15,7 @@ RUN mkdir -p /out && \
     cd /workspace/sidecar && CGO_ENABLED=0 go build -o /out/tollgate-sidecar ./cmd/sidecar && \
     cd /workspace/testserver && CGO_ENABLED=0 go build -o /out/sentinel-upstream .
 
-FROM alpine:3.20 AS gateway
+FROM alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc AS gateway
 RUN addgroup -g 10001 -S sentinel && adduser -u 10001 -S sentinel -G sentinel
 WORKDIR /app
 COPY --from=builder /out/tollgate-gateway /usr/local/bin/tollgate-gateway
@@ -26,7 +26,7 @@ HEALTHCHECK --interval=5s --timeout=3s --start-period=8s --retries=8 \
   CMD ["/usr/local/bin/tollgate-gateway", "-healthcheck"]
 ENTRYPOINT ["/usr/local/bin/tollgate-gateway"]
 
-FROM alpine:3.20 AS sidecar
+FROM alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc AS sidecar
 RUN addgroup -g 10001 -S sentinel && adduser -u 10001 -S sentinel -G sentinel
 WORKDIR /app
 COPY --from=builder /out/tollgate-sidecar /usr/local/bin/tollgate-sidecar
@@ -37,7 +37,7 @@ HEALTHCHECK --interval=5s --timeout=3s --start-period=8s --retries=8 \
   CMD ["/usr/local/bin/tollgate-sidecar", "-healthcheck"]
 ENTRYPOINT ["/usr/local/bin/tollgate-sidecar"]
 
-FROM alpine:3.20 AS testserver
+FROM alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc AS testserver
 RUN addgroup -g 10001 -S sentinel && adduser -u 10001 -S sentinel -G sentinel
 WORKDIR /app
 COPY --from=builder /out/sentinel-upstream /usr/local/bin/sentinel-upstream

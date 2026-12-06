@@ -24,6 +24,7 @@ $requiredPaths = @(
     "tests/chaos",
     "tests/performance",
     ".github/workflows",
+    "docs",
     "scripts"
 )
 

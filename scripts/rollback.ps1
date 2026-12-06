@@ -54,10 +54,18 @@ function Read-EnvRecord {
     return $h
 }
 
-if ($RollbackTag) {
-    if ($RollbackTag -in @("latest", "dev-local")) {
-        throw "Refusing mutable rollback tag '$RollbackTag'."
+function Assert-ImmutableTag {
+    param([string]$Tag)
+    if (-not $Tag -or $Tag -in @("latest", "dev", "dev-local", "local", "main", "master", "edge", "nightly", "stable", "canary", "head", "snapshot", "test") -or $Tag -match '-(dev|local)$') {
+        throw "Refusing mutable rollback tag '$Tag'."
     }
+    if ($Tag -notmatch '^(v?[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?|sha-[0-9a-fA-F]{7,}(-[0-9A-Za-z._-]+)?|(rel|demo|ci)-[0-9A-Za-z._-]+)$') {
+        throw "Rollback tag '$Tag' must be version-based or SHA-based."
+    }
+}
+
+if ($RollbackTag) {
+    Assert-ImmutableTag -Tag $RollbackTag
     $releaseRecord = Join-Path $releasesDir "$RollbackTag.env"
     if (-not (Test-Path $releaseRecord)) {
         throw "Unknown rollback target '$RollbackTag': verified release record not found at $releaseRecord."
@@ -81,9 +89,7 @@ if ($RollbackTag) {
 }
 
 $targetTag = $meta["SENTINEL_IMAGE_TAG"]
-if (-not $targetTag -or $targetTag -in @("latest", "dev-local")) {
-    throw "Invalid or mutable tag '$targetTag' in release metadata."
-}
+Assert-ImmutableTag -Tag $targetTag
 
 $recCompose = if ($meta.ContainsKey("COMPOSE_FILE") -and $meta["COMPOSE_FILE"]) { $meta["COMPOSE_FILE"] } else { "infra/docker-compose/docker-compose.yml" }
 $recOverride = if ($meta.ContainsKey("OVERRIDE_FILE")) { $meta["OVERRIDE_FILE"] } else { "" }

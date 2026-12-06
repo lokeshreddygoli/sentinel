@@ -60,4 +60,3 @@ infra/certificates/generated/
 # Local-only and editor AI scaffolding
 .cursor/
 prompts/
-docs/

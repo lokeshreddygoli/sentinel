@@ -31,6 +31,7 @@ type Config struct {
 	AllowPrivateUpstream bool
 	ActiveBucketsFn      func() int
 	SpoolUtilizationFn   func() float64
+	SpoolHealthyFn       func() bool
 	AlivePeersFn         func() int
 }
 
@@ -161,6 +162,18 @@ func NewServer(enf *enforcer.Enforcer, policies *policy.Cache, cfg Config, logge
 			Help: "Fraction (0-1) of durable usage spool capacity currently occupied",
 		}, fn))
 	}
+	if cfg.SpoolHealthyFn != nil {
+		fn := cfg.SpoolHealthyFn
+		reg.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "sentinel_gateway_spool_healthy",
+			Help: "1 if the durable usage spool storage is healthy, else 0",
+		}, func() float64 {
+			if fn() {
+				return 1
+			}
+			return 0
+		}))
+	}
 	if cfg.AlivePeersFn != nil {
 		fn := cfg.AlivePeersFn
 		reg.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
@@ -243,7 +256,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleReady(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	if !s.policies.HasSynced() {
+	if !s.policies.HasSynced() || (s.cfg.SpoolHealthyFn != nil && !s.cfg.SpoolHealthyFn()) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = w.Write([]byte(`{"status":"NOT_READY"}`))
 		return

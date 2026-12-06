@@ -289,4 +289,20 @@ func TestVerticalSliceGatewayEndToEndEnforcementAndUsageReporting(t *testing.T) 
 	if reported != 5 {
 		t.Fatalf("expected 5 reported usage events (3 allowed + 2 denied), got %d", reported)
 	}
+
+	// /readyz must fail closed (503) when spool storage is unhealthy
+	unhealthySrv := proxy.NewServer(enf, cache, proxy.Config{
+		TrustedUpstreamHosts: []string{"127.0.0.1", "localhost"},
+		SpoolHealthyFn:       func() bool { return false },
+	}, nil)
+	unhealthyEdge := httptest.NewServer(unhealthySrv.Handler())
+	defer unhealthyEdge.Close()
+	rResp, err := http.Get(unhealthyEdge.URL + "/readyz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rResp.Body.Close()
+	if rResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 /readyz when spool unhealthy, got %d", rResp.StatusCode)
+	}
 }

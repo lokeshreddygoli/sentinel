@@ -17,7 +17,7 @@ A multi-tenant, distributed API gateway platform designed to enforce shared quot
 
 **Designed and developed by [Lokesh Reddy](https://github.com/lokeshreddygoli) & [Tejaswini](https://github.com/Tejaswinikanaparthi)**
 
-[Overview](#overview) · [Architecture](#architecture) · [Quick Start](#quick-start) · [Live Demo](#live-demo) · [Engineering Results](#engineering-results) · [Deployment & Rollback](#deployment-and-rollback)
+[Overview](#overview) · [Architecture](#architecture) · [Quick Start](#quick-start) · [Live Demo](#live-demo) · [Engineering Results](#engineering-results) · [Deployment & Rollback](#deployment-and-rollback) · [Documentation](#documentation)
 
 </div>
 
@@ -39,9 +39,9 @@ The objective is to keep database transactions outside the request hot path, pre
 | Duplicate messages and node restarts | Idempotency keys, replay tombstones, and monotonic node-epoch fencing |
 | Control-plane unavailability | Conservative local enforcement with explicit failure semantics and standby allowances |
 | Multi-tenant security | OAuth2/RS256 JWT, RBAC, ABAC, SSRF protection, and reloadable mTLS with SPIFFE/CN verification |
-| Reliable usage accounting | True durable group-commit `fsync` WAL spool, async decoupled gRPC drain, and PostgreSQL `unnest` deduplication |
+| Reliable usage accounting | True durable group-commit `fsync` WAL spool, RFC 8259 JSON serialization, fail-closed unhealthy storage checks, and PostgreSQL `unnest` deduplication |
 
-> **Design principle:** Uncertain quota is never automatically treated as available capacity, and critical `200` requests are never acknowledged until their usage record is durably synchronized to disk.
+> **Design principle:** Uncertain quota is never automatically treated as available capacity, critical `200` requests are never acknowledged until their usage record is durably synchronized to disk, and failed disk rollbacks mark storage unhealthy and fail closed (`503` + `/readyz` unready).
 
 ## Architecture
 
@@ -82,7 +82,7 @@ flowchart TB
 - Sharded `0 B/op` token-bucket rate limiting and local quota accounting
 - Peer discovery via SWIM gossip and controlled peer-to-peer quota borrowing (`PeerLoanService`)
 - Bounded JWKS token cache, pre-indexed route/policy cache, replay tombstones, and epoch fencing
-- True durable group-commit usage WAL (`fsync` before critical `200` ack, decoupled from network RPCs, fail-closed `503` on critical persistence errors)
+- True durable group-commit usage WAL (`fsync` before critical `200` ack, decoupled non-critical `429` buffering and `ioMu`-free checkpointing, fail-closed `503` + `/readyz` unready on persistence or rollback errors)
 
 ## Request Lifecycle & Quota Consistency
 
@@ -96,7 +96,7 @@ sequenceDiagram
     participant U as Upstream API
     Note over T,C: Policies and quota leases synchronize via gRPC / mTLS
     A->>T: Authenticated API request
-    T->>T: Verify JWT, revocation, tenant, route, policy, rate, and lease
+    T->>T: Verify JWT, revocation, tenant, route, policy, rate, storage health, and lease
     alt Local capacity available
         T->>S: Append critical usage record (group-commit write + fsync)
         S-->>T: Durable sync confirmed
@@ -104,7 +104,7 @@ sequenceDiagram
         U-->>T: Upstream response
         T-->>A: HTTP 200 + X-RateLimit-* headers
     else Local quota exhausted
-        T-->>A: HTTP 429 (non-critical event buffered)
+        T-->>A: HTTP 429 (non-critical event buffered asynchronously)
         T->>P: Request peer loan asynchronously over mTLS
         P-->>T: Reserved loan or rejection
         T->>T: Validate and attach loan once (replay-protected)
@@ -127,6 +127,8 @@ available_pool + active_leased + settled_consumed + uncertain_expired
                          = authorized_budget
 ```
 
+Read the [quota correctness invariants](docs/architecture/QUOTA_CORRECTNESS_INVARIANTS.md), [loan lifecycle](docs/architecture/QUOTA_LIFECYCLE_AND_LOANS.md), and [authentication and threat model](docs/security/AUTHENTICATION_AND_THREAT_MODEL.md) for formal accounting rules, zero-trust controls, and failure boundaries.
+
 ## Technology
 
 | Layer | Stack |
@@ -137,8 +139,8 @@ available_pool + active_leased + settled_consumed + uncertain_expired
 | Internal communication | gRPC · Protocol Buffers (`buf`) |
 | Security | OAuth2 · RS256 JWT · RBAC/ABAC · mTLS (SPIFFE/CN) · OpenSSL |
 | Observability | Prometheus · Grafana · W3C `traceparent` |
-| Verification | JUnit 5 · Testcontainers · Go `-race` · k6 · Docker chaos |
-| Delivery | Docker Compose · GitHub Actions · Gitleaks · Trivy · SPDX SBOM |
+| Verification | JUnit 5 · Testcontainers · Go `-race` & fuzzing · k6 · Docker chaos |
+| Delivery | Docker Compose (SHA-pinned base/infra images) · GitHub Actions · Gitleaks · Trivy · SPDX SBOM |
 
 PostgreSQL is the authoritative quota ledger. No external message broker, distributed cache, or orchestration platform is required.
 
@@ -165,7 +167,7 @@ SENTINEL_IMAGE_TAG=demo-$(date -u +%Y%m%d%H%M%S) \
 ENABLE_SIDECAR=true bash scripts/deploy.sh
 ```
 
-> The default Compose configuration uses development credentials for local testing only. For hardened mTLS deployment (`docker-compose.mtls.yml`), generate isolated node certificates (`scripts/generate-certs.sh`) and provide non-default secrets.
+> The default Compose configuration uses development credentials for local testing only. For hardened mTLS deployment (`docker-compose.mtls.yml`), generate isolated node certificates (`scripts/generate-certs.sh`), provide non-default secrets, and specify an explicit immutable `SENTINEL_IMAGE_TAG` or digest reference; see [deployment and rollback](docs/operations/DEPLOYMENT_AND_ROLLBACK.md).
 
 ### 2. Service endpoints
 
@@ -196,11 +198,11 @@ The script provisions an isolated tenant, route, strict policy (`quotaLimit=3`),
 | 3 | Gateway 3 | HTTP `200` |
 | 4 | Gateway 1 | HTTP `429` — global quota exhausted |
 
-### Recruiter demonstration walkthrough
+### Operational walkthrough
 
 1. Start the stack (`SENTINEL_IMAGE_TAG=demo-01 ENABLE_SIDECAR=true bash scripts/deploy.sh`).
 2. Run `bash scripts/verify-vertical-slice.sh` to show live cross-gateway strict quota enforcement (`200/200/200/429`) and PostgreSQL conservation verification.
-3. Open Prometheus ([http://localhost:9095/targets](http://localhost:9095/targets)) and Grafana ([http://localhost:3000](http://localhost:3000), **Sentinel Platform Overview**) to show live metrics.
+3. Open Prometheus ([http://localhost:9095/targets](http://localhost:9095/targets)) and Grafana ([http://localhost:3000](http://localhost:3000), **Sentinel Platform Overview**) to inspect live metrics.
 4. On a disposable stack, run `bash tests/chaos/run-chaos-suite.sh` to demonstrate `SIGKILL` gateway crash recovery, Arbiter outage survival, PostgreSQL restart recovery, network partition healing, and delayed RPC resilience with zero quota over-allocation.
 5. Tear down cleanly: `docker compose -f infra/docker-compose/docker-compose.yml --profile sidecar down -v`.
 
@@ -210,32 +212,29 @@ The script provisions an isolated tenant, route, strict policy (`quotaLimit=3`),
 
 | Verification milestone | Observed verified result |
 | :--- | :--- |
-| Static & contract checks | `scripts/verify-all.sh` passed (`verify-layout.sh` 20/20, `buf lint`, `spotlessCheck`, `go vet`) |
-| Java tests & PostgreSQL 16 integration | **25/25 passed** (`23` unit/ArchUnit/MockMvc + `2` Testcontainers PostgreSQL 16 integration tests, `0` skipped) |
-| Go tests & race detection | All 10 tested Go packages passed `gofmt`, `go vet`, and `go test -race -count=1` (`0` data races) |
-| Usage spool durability (`SIGKILL`) | Subprocess `Process.Kill()` test with `32` (`>8`) critical records survived without `Close()`/`FlushOnce()`, recovered monotonically, and deduplicated across replays; concurrent group-commit batching, disk fault injection, and delayed-network isolation tests passed under `-race` |
+| Static & contract checks | `scripts/verify-all.sh` passed (`verify-layout.sh` 21/21, `buf lint`, `spotlessCheck`, `go vet`, Compose dev & `--no-interpolate` mTLS config) |
+| Java tests & PostgreSQL 16 integration | `./gradlew spotlessCheck test :application:integrationTest --rerun-tasks --no-daemon` passed against pinned `postgres:16-alpine@sha256:...` (`BUILD SUCCESSFUL`, `0` skipped) |
+| Go tests, `-race` & fuzzing | All 10 tested Go packages passed `gofmt`, `go vet`, `go test -race -count=1` (`0` data races), plus `FuzzAppendEventJSON` (`21,572` execs in 5s, `0` failures) |
+| Usage spool durability & fail-closed guarantees | Deterministic barrier group-commit test, `SIGKILL` `32`-record (`>8`) recovery test, RFC 8259 JSON round-trip suite, and failed rollback/truncation unhealthy fail-closed tests (`Enforcer` `503` + `/readyz` `503`) all passed under `-race` |
 | Strict multi-gateway k6 test | `200` allowed / `400` denied against global limit `200` across `tollgate-1..3` (`0` errors) |
-| PostgreSQL `quota_windows` conservation | Verified `available_pool + active_leased + settled_consumed + uncertain_expired == authorized_budget` across `verify-vertical-slice.sh` and all `7/7` k6 quota windows |
-| Container chaos suite | **5/5 experiments passed** (`SIGKILL tollgate-2`, Arbiter outage, Postgres restart, `tollgate-3` partition, Arbiter pause/unpause) |
-| Hardened mTLS + live cert rotation | `docker-compose.mtls.yml` + isolated OpenSSL PKI passed HTTPS/mTLS vertical slice, `5/5` Prometheus mTLS targets `up`, and live `tollgate-1` cert rotation without restart |
-| Staged deploy & rollback E2E | Verified forward deploy, sidecar toggle, immutable-tag conflict rejection, partial failure auto-rollback, and manual rollback |
+| PostgreSQL `quota_windows` conservation | Verified `available_pool + active_leased + settled_consumed + uncertain_expired == authorized_budget` across `verify-vertical-slice.sh` and all `10/10` database window rows |
+| Container chaos suite | **5/5 experiments passed** (`SIGKILL tollgate-2` `22/30`, Arbiter outage `37/60`, Postgres restart `3/5`, `tollgate-3` partition `20/20`, Arbiter pause/unpause) |
+| Immutable container & deploy/rollback guards | Dockerfiles and Compose infra images pinned by `@sha256:` digests; `deploy.sh` rejected mutable tags (`latest`, `main`), deployed `rel-20261206-01`, and verified running SHA-256 image identities |
 
 ### Verified Performance Metrics (With True Durable Group Commit)
 
-In-memory Go `tokenbucket` microbenchmarks execute at **351.0–712.3 ns/op** with **0 B/op and 0 allocs/op**. With synchronous durable group-commit `fsync` enabled, `BenchmarkProxyAllow200WithSpool-12` runs at **1.87 ms/op** (12-thread parallel on `/tmp`, ~1.9x faster than the pre-optimization per-request sync baseline) and `BenchmarkProxyDeny429WithSpool-12` at **34.84 µs/op**.
+In-memory Go `tokenbucket` microbenchmarks execute at **143.5–507.0 ns/op** with **0 B/op and 0 allocs/op**. With synchronous durable group-commit `fsync` enabled, `BenchmarkProxyAllow200WithSpool-12` runs at **824.5 µs/op** (`824,499 ns/op`, 4.3x faster than the pre-optimization baseline) and `BenchmarkProxyDeny429WithSpool-12` at **3.29 µs/op** (`3,290 ns/op`).
 
 End-to-end k6 benchmarks (WSL2 12-thread laptop, CPU isolation `0-3`/`4-5`/`6-11`, direct container bridge IPs, real `fsync` on WSL2 `ext4.vhdx` volumes):
 
 | Scenario | Threshold Result | Total Req/s | Allowed `200` Req/s | Denied `429` Req/s | Combined `p50` / `p95` / `p99` | Errors |
 |---|---|---:|---:|---:|---|---:|
-| `sustained.js` (`200/s`, `60s`, `BOUNDED_5`) | `p95<25ms` crossed (`34.54 ms`), `p99<75ms` passed | 175.97 | 175.80 (`11,993`) | 0.10 (`7`) | `14.12` / `34.54` / `46.15` ms | 0 |
-| Extended sustained (`200/s`, `180s`) | **PASSED** (`exit 0`) | 180.99 | 180.92 (`35,993`) | 0.04 (`8`) | `10.64` / `22.53` / `29.65` ms | 0 |
-| `burst.js` (`50->500->50 VUs`, `STRICT`) | `p99<120ms` crossed (`228.17 ms` final; `100.50 ms` prior run) | 6,370.39 | 51.72 (`2,679`) | 6,318.58 (`327,284`) | `13.78` / `94.40` / `228.17` ms | 0 |
-| `ramp.js` (`50->300 VUs`, `BOUNDED_20`) | **PASSED** (`exit 0`) | 7,289.77 | 1,476.78 (`149,998`) | 5,812.94 (`590,424`) | `10.21` / `35.01` / `61.11` ms | 0 |
-| `multi-gateway-hot-tenant.js` (`STRICT Q=200`) | **PASSED** (`exit 0`) | 193.04 | 63.81 (`200`) | 127.63 (`400`) | `4.88` / `53.20` / `60.80` ms | 0 |
+| `sustained.js` (`200/s`, `60s`, `BOUNDED_5`) | **PASSED** (`exit 0`, `p95<25ms`, `p99<75ms`) | 188.60 | 188.52 (`12,001`) | 0 (`0`) | `10.42` / `22.00` / `38.75` ms | 0 |
+| `burst.js` (`50->500->50 VUs`, `45s`, `STRICT`) | **PASSED** (`exit 0`, `p99<120ms`, `429>0`) | 7,818.05 | 93.57 (`4,549` across 2 windows) | 7,724.38 (`375,539`) | `11.31` / `59.43` / `119.29` ms | 0 |
+| `ramp.js` (`50->300 VUs`, `90s`, `BOUNDED_20`) | **PASSED** (`exit 0`, `p95<40ms`, `p99<100ms`) | 7,476.30 | 1,535.53 (`144,775`) | 5,940.71 (`560,109`) | `8.64` / `33.39` / `58.88` ms | 0 |
+| `multi-gateway-hot-tenant.js` (`STRICT Q=200`) | **PASSED** (`exit 0`, `200<=200`, `429>=400`) | 204.97 | 67.76 (`200`) | 135.52 (`400`) | `4.78` / `49.35` / `116.34` ms | 0 |
 
-- **Resource bounds (180s extended sustained):** `tollgate-1` RSS held steady at `10.36–11.77 MiB`, `spool_utilization_ratio` stayed `< 0.01%` (`4.49e-5` to `8.99e-5`), `active_buckets` stayed at `5`, and `arbiter` RSS plateaued at `460–469.5 MiB`.
-- **Known limitations:** Single-host WSL2 `ext4.vhdx` virtualized disk `fsync` (~10–14 ms) and 500-VU shared-CPU contention affect `sustained.js` (60s) and `burst.js` tail latency; production latency benchmarks should run on dedicated Linux hosts with NVMe storage.
+[Full benchmark report](docs/testing/PERFORMANCE_BENCHMARK_REPORT.md) · [Testing and chaos report](docs/testing/TESTING_AND_CHAOS_REPORT.md)
 
 ## Deployment and Rollback
 
@@ -251,7 +250,7 @@ SENTINEL_IMAGE_TAG=rel-20261206-01 OVERRIDE_FILE=infra/docker-compose/docker-com
 bash scripts/rollback.sh
 ```
 
-- `deploy.sh` refuses mutable tags (`latest`, `dev-local`), rejects overwriting an existing immutable tag with a different image digest, stores secret-free (`--no-interpolate`) Compose snapshots with `0600`/`0700` permissions, and triggers automatic rollback if any rolling stage fails.
+- `deploy.sh` and `rollback.sh` (plus PowerShell counterparts) refuse mutable tags (`latest`, `dev`, `dev-local`, `main`, `master`, `edge`, `nightly`, `stable`, `canary`, `*-dev`, `*-local`), require version-based or SHA-based image references, reject overwriting an existing immutable tag with a different image digest, store secret-free (`--no-interpolate`) Compose snapshots with `0600`/`0700` permissions, and trigger automatic rollback if any rolling stage fails.
 - `.github/workflows/release.yml` builds all 4 images, runs Trivy `CRITICAL,HIGH` scans before push, prevents immutable tag overwrites, verifies remote manifest digests vs `sha-<commit>`, generates SPDX SBOMs + `SHA256SUMS.txt`, and publishes the GitHub Release when a `v*.*.*` tag is pushed.
 
 ## Verification Commands
@@ -263,19 +262,32 @@ bash scripts/verify-all.sh
 # Live PostgreSQL 16 Testcontainers integration
 (cd arbiter && bash gradlew spotlessCheck test :application:integrationTest --rerun-tasks --no-daemon)
 
-# Go concurrency & durability verification
-(cd tollgate && go test -race -count=1 ./tokenbucket/... ./sidecar/... ./gateway/... ./gossip/... ./testserver/... ./gen/...)
+# Go concurrency, durability & fuzz verification
+(cd tollgate && go test -race -count=1 ./tokenbucket/... ./sidecar/... ./gateway/... ./gossip/... ./testserver/... ./gen/... && go test -run='^$' -fuzz=FuzzAppendEventJSON -fuzztime=5s ./sidecar/usage)
 
 # Microbenchmarks
 (cd tollgate && go test -run='^$' -bench=. -benchmem ./tokenbucket/... ./gateway/proxy/...)
 
 # Performance suite against a running local Compose stack
-EVIDENCE_DIR=tmp/perf-evidence bash tests/performance/run-perf-suite.sh
+EVIDENCE_DIR=docs/testing/evidence bash tests/performance/run-perf-suite.sh
 ```
+
+## Documentation
+
+| Topic | Reference |
+| :--- | :--- |
+| Architecture & diagrams | [System architecture](docs/architecture/ARCHITECTURE.md) · [Component & sequence diagrams](docs/architecture/COMPONENT_AND_SEQUENCE_DIAGRAMS.md) |
+| Quota correctness | [Quota invariants](docs/architecture/QUOTA_CORRECTNESS_INVARIANTS.md) · [Quota lifecycle & peer loans](docs/architecture/QUOTA_LIFECYCLE_AND_LOANS.md) |
+| API contracts & schema | [REST API](docs/api/REST_API.md) · [gRPC & Protobuf API](docs/api/GRPC_PROTO_API.md) · [PostgreSQL schema](docs/database/DATABASE_SCHEMA.md) |
+| Security & operations | [Authentication & threat model](docs/security/AUTHENTICATION_AND_THREAT_MODEL.md) · [Deployment & rollback](docs/operations/DEPLOYMENT_AND_ROLLBACK.md) · [Failure handling](docs/operations/FAILURE_HANDLING.md) · [Observability & SLOs](docs/operations/OBSERVABILITY_SLOS.md) |
+| Build & layout | [Repository layout](docs/REPOSITORY_LAYOUT.md) · [Arbiter build guide](docs/ARBITER_BUILD.md) · [Local dev & troubleshooting](docs/operations/LOCAL_DEV_AND_TROUBLESHOOTING.md) |
+| Verification & decisions | [Testing & chaos report](docs/testing/TESTING_AND_CHAOS_REPORT.md) · [Performance benchmark report](docs/testing/PERFORMANCE_BENCHMARK_REPORT.md) · [Architecture decision records](docs/adr/) |
+
+[Complete documentation index →](docs/README.md)
 
 ## Release Status
 
-All correctness, durability, chaos, and mTLS security verification gates pass locally; release automation (`.github/workflows/release.yml`, `scripts/deploy.sh`, `scripts/rollback.sh`) is hardened and verified. Final release tagging (`v1.0.0`) awaits confirmation of a green `ci.yml` run on the final commit and explicit user authorization.
+All correctness, durability, security, chaos, and k6 performance verification gates pass locally on the current codebase; `v1.0.0` release automation (`.github/workflows/release.yml`, `scripts/deploy.{sh,ps1}`, `scripts/rollback.{sh,ps1}`) is hardened and ready. Release tag `v1.0.0` is prepared without publishing until explicitly authorized following a green `ci.yml` run on the final commit.
 
 ---
 

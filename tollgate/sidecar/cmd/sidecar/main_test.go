@@ -161,6 +161,20 @@ func TestSidecarAuthorizeHealthReadyAndMetricsEndpoints(t *testing.T) {
 	if mRec.Code != http.StatusOK || !strings.Contains(string(mBody), "sentinel_sidecar_authorize_requests_total") {
 		t.Fatalf("expected Prometheus metrics output, status=%d body=%s", mRec.Code, string(mBody))
 	}
+
+	// 5. /readyz fails closed (503) when spool storage reports unhealthy
+	unhealthyHandler := buildSidecarHandler(
+		enforcer.NewEnforcer(verifier, cache, engine, nil, nil, tokenbucket.RealClock{}),
+		cache,
+		nil,
+		time.Minute,
+		func() bool { return false },
+	)
+	uRec := httptest.NewRecorder()
+	unhealthyHandler.ServeHTTP(uRec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if uRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 /readyz when storage unhealthy, got %d", uRec.Code)
+	}
 }
 
 func mustSpool(t *testing.T) *usage.Spool {

@@ -27,9 +27,27 @@ if (-not $ImageTag -and $env:SENTINEL_IMAGE_TAG) {
 if (-not $ImageTag) {
     $ImageTag = "rel-" + (Get-Date).ToUniversalTime().ToString("yyyyMMddHHmmss")
 }
-if ($ImageTag -in @("latest", "dev-local")) {
-    throw "Refusing mutable image tag '$ImageTag' for release deployment."
+function Assert-ImmutableTag {
+    param([string]$Tag)
+    if (-not $Tag -or $Tag -in @("latest", "dev", "dev-local", "local", "main", "master", "edge", "nightly", "stable", "canary", "head", "snapshot", "test") -or $Tag -match '-(dev|local)$') {
+        throw "Refusing mutable image tag '$Tag' (immutable version or SHA tag required)."
+    }
+    if ($Tag -notmatch '^(v?[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?|sha-[0-9a-fA-F]{7,}(-[0-9A-Za-z._-]+)?|(rel|demo|ci)-[0-9A-Za-z._-]+)$') {
+        throw "Image tag '$Tag' must be version-based (e.g. v1.0.0, rel-...) or SHA-based (e.g. sha-<commit>)."
+    }
 }
+
+function Assert-ImmutableImageRef {
+    param([string]$Ref)
+    if ($Ref -match '@sha256:[0-9a-f]{64}$') { return }
+    $lastSeg = ($Ref -split '/')[-1]
+    if ($lastSeg -notmatch ':') {
+        throw "Image reference '$Ref' must include an immutable version/SHA tag or @sha256 digest."
+    }
+    Assert-ImmutableTag -Tag ($lastSeg -split ':')[-1]
+}
+
+Assert-ImmutableTag -Tag $ImageTag
 
 $sidecarOn = [bool]$EnableSidecar -or ($env:ENABLE_SIDECAR -eq "true") -or (("," + $env:COMPOSE_PROFILES + ",") -match ",sidecar,")
 
@@ -49,6 +67,10 @@ $finalArbiter = if ($env:ARBITER_IMAGE) { $env:ARBITER_IMAGE } else { "sentinel-
 $finalGw = if ($env:TOLLGATE_GATEWAY_IMAGE) { $env:TOLLGATE_GATEWAY_IMAGE } else { "sentinel-tollgate-gateway:$ImageTag" }
 $finalSidecar = if ($env:TOLLGATE_SIDECAR_IMAGE) { $env:TOLLGATE_SIDECAR_IMAGE } else { "sentinel-tollgate-sidecar:$ImageTag" }
 $finalUpstream = if ($env:UPSTREAM_IMAGE) { $env:UPSTREAM_IMAGE } else { "sentinel-upstream:$ImageTag" }
+Assert-ImmutableImageRef -Ref $finalArbiter
+Assert-ImmutableImageRef -Ref $finalGw
+Assert-ImmutableImageRef -Ref $finalSidecar
+Assert-ImmutableImageRef -Ref $finalUpstream
 
 function Protect-ReleasePath {
     param([string]$TargetPath)

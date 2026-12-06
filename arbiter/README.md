@@ -26,3 +26,5 @@ Requires JDK 21+. From `arbiter/`:
 ./gradlew :application:bootJar --no-daemon
 ./gradlew :application:integrationTest --no-daemon       # Requires Docker Engine for Testcontainers PostgreSQL 16
 ```
+
+See [docs/ARBITER_BUILD.md](../docs/ARBITER_BUILD.md) for module conventions and boundary rules.

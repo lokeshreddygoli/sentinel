@@ -1,0 +1,25 @@
+# Sentinel Documentation Index
+
+- **Overview & Repository**
+  - [Repository Layout](REPOSITORY_LAYOUT.md)
+  - [Arbiter Build & Module Guide](ARBITER_BUILD.md)
+- **Architecture & Design**
+  - [System Architecture](architecture/ARCHITECTURE.md)
+  - [Component & Sequence Diagrams](architecture/COMPONENT_AND_SEQUENCE_DIAGRAMS.md)
+  - [Quota Correctness Invariants](architecture/QUOTA_CORRECTNESS_INVARIANTS.md)
+  - [Quota Lifecycle & Peer Loan Protocol](architecture/QUOTA_LIFECYCLE_AND_LOANS.md)
+  - ADRs: [ADR-0001](adr/ADR-0001-monorepo-and-dual-plane-split.md), [ADR-0002](adr/ADR-0002-simplify-to-postgresql-and-grpc.md), [ADR-0003](adr/ADR-0003-conservative-loan-reclamation-and-fencing.md), [ADR-0004](adr/ADR-0004-usage-dedup-and-durable-spool.md)
+- **Contracts & Schema**
+  - [Control-Plane REST API](api/REST_API.md)
+  - [gRPC & Protobuf Contracts](api/GRPC_PROTO_API.md)
+  - [PostgreSQL Schema & Migrations](database/DATABASE_SCHEMA.md)
+- **Security & Operations**
+  - [Authentication, RBAC/ABAC & Threat Model](security/AUTHENTICATION_AND_THREAT_MODEL.md)
+  - [Certificate Management](../infra/certificates/README.md)
+  - [Local Development & Troubleshooting](operations/LOCAL_DEV_AND_TROUBLESHOOTING.md)
+  - [Deployment & Rollback Guide](operations/DEPLOYMENT_AND_ROLLBACK.md)
+  - [Observability & SLOs](operations/OBSERVABILITY_SLOS.md)
+  - [Failure Handling & Recovery](operations/FAILURE_HANDLING.md)
+- **Testing & Performance**
+  - [Testing & Chaos Engineering Report](testing/TESTING_AND_CHAOS_REPORT.md)
+  - [Performance Benchmark Report](testing/PERFORMANCE_BENCHMARK_REPORT.md)

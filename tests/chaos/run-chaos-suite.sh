@@ -52,8 +52,8 @@ provision_scenario() {
   tok=$(curl -fsS -u "${cid}:${csec}" -d "grant_type=client_credentials&scope=api:read" \
     "${ARBITER_URL}/oauth2/token" | jq -r '.access_token')
 
-  # Poll until at least one lease exists or allow gateways to fetch on demand
-  for _ in $(seq 1 30); do
+  # Poll until at least one lease exists (waiting past max 10s stream reconnect backoff)
+  for _ in $(seq 1 50); do
     local cnt
     cnt=$(curl -fsS -u "${ADMIN_USER}:${ADMIN_PASS}" "${ARBITER_URL}/api/v1/tenants/${tid}/leases" | jq 'length')
     if ((cnt >= 1)); then break; fi

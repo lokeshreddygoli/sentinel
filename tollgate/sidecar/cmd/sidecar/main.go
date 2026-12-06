@@ -150,7 +150,7 @@ func main() {
 	)
 
 	reg := prometheus.NewRegistry()
-	mux := buildSidecarHandler(enf, cache, reg, maxStale)
+	mux := buildSidecarHandler(enf, cache, reg, maxStale, spool.Healthy)
 
 	srv := &http.Server{
 		Addr:              listenAddr,
@@ -213,7 +213,7 @@ func runSidecarHealthcheck(listenAddr, httpTLSCert, httpTLSKey, httpClientCA, tr
 	return gossip.ProbeReadyz(ctx, listenAddr, "8082", useTLS, caPath, clientCert, clientKey)
 }
 
-func buildSidecarHandler(enf *enforcer.Enforcer, cache *policy.Cache, reg *prometheus.Registry, maxStale time.Duration) http.Handler {
+func buildSidecarHandler(enf *enforcer.Enforcer, cache *policy.Cache, reg *prometheus.Registry, maxStale time.Duration, spoolHealthyFn ...func() bool) http.Handler {
 	reqTotal := prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "sentinel_sidecar_authorize_requests_total",
@@ -238,9 +238,13 @@ func buildSidecarHandler(enf *enforcer.Enforcer, cache *policy.Cache, reg *prome
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"status":"UP"}`))
 	})
+	var healthyFn func() bool
+	if len(spoolHealthyFn) > 0 {
+		healthyFn = spoolHealthyFn[0]
+	}
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if !cache.HasSynced() || cache.IsStale(time.Now().UTC(), maxStale) {
+		if !cache.HasSynced() || cache.IsStale(time.Now().UTC(), maxStale) || (healthyFn != nil && !healthyFn()) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write([]byte(`{"status":"NOT_READY"}`))
 			return
