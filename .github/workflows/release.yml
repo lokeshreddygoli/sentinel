@@ -5,64 +5,387 @@ on:
     tags:
       - "v*.*.*"
 
-permissions:
-  contents: read
-  packages: write
+# Least privilege at workflow level; grant elevated scopes only to the specific job requiring them.
+permissions: {}
+
+env:
+  TRIVY_VERSION_PIN: v0.36.0
 
 jobs:
-  release:
+  verify-ci:
+    name: Verify CI-Passed Release Commit
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      ci_run_id: ${{ steps.check_ci.outputs.ci_run_id }}
+      verified_sha: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Verify immutable semver tag and branch ancestry
+        run: |
+          if [[ ! "${{ github.ref_name }}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: Tag '${{ github.ref_name }}' does not match semantic version vX.Y.Z." >&2
+            exit 1
+          fi
+          if git rev-parse --verify origin/main >/dev/null 2>&1; then
+            TARGET_BRANCH="origin/main"
+          elif git rev-parse --verify origin/master >/dev/null 2>&1; then
+            TARGET_BRANCH="origin/master"
+          else
+            echo "ERROR: Neither origin/main nor origin/master exists." >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "${{ github.sha }}" "$TARGET_BRANCH"; then
+            echo "ERROR: Tagged commit ${{ github.sha }} is not an ancestor of ${TARGET_BRANCH}." >&2
+            exit 1
+          fi
+          echo "Verified tag ${{ github.ref_name }} at commit ${{ github.sha }} is on ${TARGET_BRANCH}."
+
+      - name: Verify commit passed Sentinel CI workflow (ci.yml)
+        id: check_ci
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          runs_json=$(gh api "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?head_sha=${TARGET_SHA}&status=completed&per_page=50")
+          ci_run_id=$(jq -r '[.workflow_runs[] | select(.head_sha == env.TARGET_SHA and .conclusion == "success")][0].id // empty' <<<"$runs_json")
+          if [[ -z "$ci_run_id" ]]; then
+            echo "ERROR: Commit ${TARGET_SHA} has no completed successful Sentinel CI (ci.yml) run." >&2
+            exit 1
+          fi
+          echo "Verified CI run ${ci_run_id} passed for commit ${TARGET_SHA}."
+          echo "ci_run_id=${ci_run_id}" >>"$GITHUB_OUTPUT"
+
+  build-scan-push:
+    name: Build, Security-Scan, SBOM & Push Immutable Images
+    needs: verify-ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v7
 
       - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build & push immutable SHA-tagged Arbiter image
+      - name: Set lowercase registry prefix and asset dir
+        id: meta
+        run: |
+          repo_lc=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          echo "registry_prefix=ghcr.io/${repo_lc}" >>"$GITHUB_OUTPUT"
+          mkdir -p release-assets
+
+      - name: Build Arbiter container image locally (pre-publication scan)
         uses: docker/build-push-action@v7
         with:
           context: .
           file: arbiter/Dockerfile
-          push: true
+          load: true
+          push: false
+          provenance: false
           tags: |
-            ghcr.io/${{ github.repository }}/sentinel-arbiter:${{ github.ref_name }}
-            ghcr.io/${{ github.repository }}/sentinel-arbiter:sha-${{ github.sha }}
+            ${{ steps.meta.outputs.registry_prefix }}/sentinel-arbiter:${{ github.ref_name }}
+            ${{ steps.meta.outputs.registry_prefix }}/sentinel-arbiter:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ github.ref_name }}
 
-      - name: Build & push immutable SHA-tagged Tollgate gateway image
+      - name: Build Tollgate gateway container image locally (pre-publication scan)
         uses: docker/build-push-action@v7
         with:
           context: tollgate
           file: tollgate/Dockerfile
           target: gateway
-          push: true
+          load: true
+          push: false
+          provenance: false
           tags: |
-            ghcr.io/${{ github.repository }}/sentinel-tollgate-gateway:${{ github.ref_name }}
-            ghcr.io/${{ github.repository }}/sentinel-tollgate-gateway:sha-${{ github.sha }}
+            ${{ steps.meta.outputs.registry_prefix }}/sentinel-tollgate-gateway:${{ github.ref_name }}
+            ${{ steps.meta.outputs.registry_prefix }}/sentinel-tollgate-gateway:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ github.ref_name }}
 
-      - name: Build & push immutable SHA-tagged Tollgate sidecar image
+      - name: Build Tollgate sidecar container image locally (pre-publication scan)
         uses: docker/build-push-action@v7
         with:
           context: tollgate
           file: tollgate/Dockerfile
           target: sidecar
-          push: true
+          load: true
+          push: false
+          provenance: false
           tags: |
-            ghcr.io/${{ github.repository }}/sentinel-tollgate-sidecar:${{ github.ref_name }}
-            ghcr.io/${{ github.repository }}/sentinel-tollgate-sidecar:sha-${{ github.sha }}
+            ${{ steps.meta.outputs.registry_prefix }}/sentinel-tollgate-sidecar:${{ github.ref_name }}
+            ${{ steps.meta.outputs.registry_prefix }}/sentinel-tollgate-sidecar:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ github.ref_name }}
 
-      - name: Generate CycloneDX/SPDX SBOM via Trivy
+      - name: Build Upstream testserver container image locally (pre-publication scan)
+        uses: docker/build-push-action@v7
+        with:
+          context: tollgate
+          file: tollgate/Dockerfile
+          target: testserver
+          load: true
+          push: false
+          provenance: false
+          tags: |
+            ${{ steps.meta.outputs.registry_prefix }}/sentinel-upstream:${{ github.ref_name }}
+            ${{ steps.meta.outputs.registry_prefix }}/sentinel-upstream:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ github.ref_name }}
+
+      - name: Security-scan Arbiter image before publication (Trivy CRITICAL,HIGH)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.meta.outputs.registry_prefix }}/sentinel-arbiter:${{ github.ref_name }}
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+
+      - name: Security-scan Tollgate gateway image before publication (Trivy CRITICAL,HIGH)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.meta.outputs.registry_prefix }}/sentinel-tollgate-gateway:${{ github.ref_name }}
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+
+      - name: Security-scan Tollgate sidecar image before publication (Trivy CRITICAL,HIGH)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.meta.outputs.registry_prefix }}/sentinel-tollgate-sidecar:${{ github.ref_name }}
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+
+      - name: Security-scan Upstream image before publication (Trivy CRITICAL,HIGH)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.meta.outputs.registry_prefix }}/sentinel-upstream:${{ github.ref_name }}
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+
+      - name: Generate source SPDX SBOM via Trivy
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: fs
           format: spdx-json
-          output: sentinel-${{ github.ref_name }}-sbom.spdx.json
+          output: release-assets/sentinel-${{ github.ref_name }}-source-sbom.spdx.json
           scan-ref: .
 
-      - name: Publish checksums & SBOM to GitHub Release
+      - name: Generate Arbiter image SPDX SBOM via Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.meta.outputs.registry_prefix }}/sentinel-arbiter:${{ github.ref_name }}
+          format: spdx-json
+          output: release-assets/sentinel-${{ github.ref_name }}-arbiter-sbom.spdx.json
+
+      - name: Generate Tollgate gateway image SPDX SBOM via Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.meta.outputs.registry_prefix }}/sentinel-tollgate-gateway:${{ github.ref_name }}
+          format: spdx-json
+          output: release-assets/sentinel-${{ github.ref_name }}-tollgate-gateway-sbom.spdx.json
+
+      - name: Generate Tollgate sidecar image SPDX SBOM via Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.meta.outputs.registry_prefix }}/sentinel-tollgate-sidecar:${{ github.ref_name }}
+          format: spdx-json
+          output: release-assets/sentinel-${{ github.ref_name }}-tollgate-sidecar-sbom.spdx.json
+
+      - name: Generate Upstream image SPDX SBOM via Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.meta.outputs.registry_prefix }}/sentinel-upstream:${{ github.ref_name }}
+          format: spdx-json
+          output: release-assets/sentinel-${{ github.ref_name }}-upstream-sbom.spdx.json
+
+      - name: Guard immutable release tags and push scanned images to GHCR
+        env:
+          PREFIX: ${{ steps.meta.outputs.registry_prefix }}
+          TAG: ${{ github.ref_name }}
+          SHA_TAG: sha-${{ github.sha }}
+        run: |
+          images=(
+            sentinel-arbiter
+            sentinel-tollgate-gateway
+            sentinel-tollgate-sidecar
+            sentinel-upstream
+          )
+          for img in "${images[@]}"; do
+            tag_ref="${PREFIX}/${img}:${TAG}"
+            sha_ref="${PREFIX}/${img}:${SHA_TAG}"
+            local_id=$(docker image inspect --format '{{.Id}}' "$tag_ref")
+            # Preserve immutable release tag identities: reject overwriting an existing tag with a different image.
+            if remote_info=$(docker buildx imagetools inspect "$tag_ref" 2>/dev/null); then
+              echo "ERROR: Immutable release tag ${tag_ref} already exists in GHCR; refusing to overwrite." >&2
+              echo "$remote_info" >&2
+              exit 1
+            fi
+            docker push "$tag_ref"
+            docker push "$sha_ref"
+            echo "Pushed verified ${img} (localId=${local_id})"
+          done
+
+      - name: Verify pushed image digests, SBOMs, and generate SHA256SUMS
+        env:
+          PREFIX: ${{ steps.meta.outputs.registry_prefix }}
+          TAG: ${{ github.ref_name }}
+          SHA_TAG: sha-${{ github.sha }}
+          COMMIT_SHA: ${{ github.sha }}
+          CI_RUN_ID: ${{ needs.verify-ci.outputs.ci_run_id }}
+        run: |
+          images=(
+            sentinel-arbiter
+            sentinel-tollgate-gateway
+            sentinel-tollgate-sidecar
+            sentinel-upstream
+          )
+          digest_txt="release-assets/sentinel-${TAG}-digests.txt"
+          digest_json="release-assets/sentinel-${TAG}-digests.json"
+          : >"$digest_txt"
+          {
+            echo "# Sentinel Release Image Digests"
+            echo "# Release Tag: ${TAG}"
+            echo "# Verified Commit: ${COMMIT_SHA}"
+            echo "# Verified CI Run ID: ${CI_RUN_ID}"
+          } >>"$digest_txt"
+
+          json_entries="[]"
+          for img in "${images[@]}"; do
+            tag_ref="${PREFIX}/${img}:${TAG}"
+            sha_ref="${PREFIX}/${img}:${SHA_TAG}"
+            local_id=$(docker image inspect --format '{{.Id}}' "$tag_ref")
+            repo_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$tag_ref")
+            tag_digest=$(docker buildx imagetools inspect "$tag_ref" | awk '/^Digest:/{print $2; exit}')
+            sha_digest=$(docker buildx imagetools inspect "$sha_ref" | awk '/^Digest:/{print $2; exit}')
+
+            if [[ -z "$tag_digest" || "$tag_digest" != sha256:* ]]; then
+              echo "ERROR: Missing registry digest for ${tag_ref}" >&2
+              exit 1
+            fi
+            if [[ "$tag_digest" != "$sha_digest" ]]; then
+              echo "ERROR: Digest mismatch between ${tag_ref} (${tag_digest}) and ${sha_ref} (${sha_digest})" >&2
+              exit 1
+            fi
+            if [[ "$repo_digest" != *"@${tag_digest}" ]]; then
+              echo "ERROR: Local RepoDigest (${repo_digest}) != remote manifest digest (${tag_digest})" >&2
+              exit 1
+            fi
+
+            echo "${PREFIX}/${img}@${tag_digest}  ${tag_ref}  ${sha_ref}  local=${local_id}" >>"$digest_txt"
+            json_entries=$(jq -c \
+              --arg name "$img" \
+              --arg tagRef "$tag_ref" \
+              --arg shaRef "$sha_ref" \
+              --arg digest "$tag_digest" \
+              --arg digestRef "${PREFIX}/${img}@${tag_digest}" \
+              --arg localId "$local_id" \
+              '. + [{image: $name, tagRef: $tagRef, shaRef: $shaRef, digest: $digest, digestRef: $digestRef, localImageId: $localId}]' \
+              <<<"$json_entries")
+          done
+
+          jq -n \
+            --arg tag "$TAG" \
+            --arg commit "$COMMIT_SHA" \
+            --arg ciRunId "$CI_RUN_ID" \
+            --argjson images "$json_entries" \
+            '{releaseTag: $tag, commitSha: $commit, verifiedCiRunId: $ciRunId, images: $images}' >"$digest_json"
+
+          for sbom in release-assets/*.spdx.json; do
+            jq -e '.spdxVersion and (.packages | length > 0)' "$sbom" >/dev/null
+            echo "Verified SBOM: $sbom"
+          done
+
+          (
+            cd release-assets
+            sha256sum ./*.spdx.json "sentinel-${TAG}-digests.txt" "sentinel-${TAG}-digests.json" >"sentinel-${TAG}-SHA256SUMS.txt"
+            sha256sum -c "sentinel-${TAG}-SHA256SUMS.txt"
+          )
+
+      - name: Upload verified release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-assets-${{ github.ref_name }}
+          path: release-assets/
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [verify-ci, build-scan-push]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release assets
+        uses: actions/download-artifact@v8
+        with:
+          name: release-assets-${{ github.ref_name }}
+          path: release-assets
+
+      - name: Re-verify checksums and SBOMs prior to GitHub Release publication
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          (
+            cd release-assets
+            sha256sum -c "sentinel-${TAG}-SHA256SUMS.txt"
+            for sbom in ./*.spdx.json; do
+              jq -e '.spdxVersion and (.packages | length > 0)' "$sbom" >/dev/null
+            done
+          )
+
+      - name: Prepare release notes
+        env:
+          TAG: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          CI_RUN_ID: ${{ needs.verify-ci.outputs.ci_run_id }}
+        run: |
+          {
+            echo "## Sentinel ${TAG}"
+            echo ""
+            echo "- **Verified Commit:** \`${COMMIT_SHA}\`"
+            echo "- **Verified Sentinel CI Run:** [#${CI_RUN_ID}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${CI_RUN_ID})"
+            echo ""
+            echo "### Immutable Container Image Digests"
+            echo '```text'
+            cat "release-assets/sentinel-${TAG}-digests.txt"
+            echo '```'
+            echo ""
+            echo "### Attached Verification Assets"
+            echo "- \`sentinel-${TAG}-SHA256SUMS.txt\`"
+            echo "- \`sentinel-${TAG}-digests.txt\` / \`sentinel-${TAG}-digests.json\`"
+            echo "- SPDX SBOMs for source filesystem, \`sentinel-arbiter\`, \`sentinel-tollgate-gateway\`, \`sentinel-tollgate-sidecar\`, and \`sentinel-upstream\`"
+          } >release-notes.md
+
+      - name: Publish GitHub Release with SBOMs, digests, and checksums
         uses: softprops/action-gh-release@v3
         with:
-          files: sentinel-${{ github.ref_name }}-sbom.spdx.json
+          body_path: release-notes.md
+          files: release-assets/*

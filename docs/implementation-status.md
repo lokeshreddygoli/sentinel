@@ -2,31 +2,35 @@
 
 **Last Updated:** 2026-12-06  
 **Repository Root:** `d:\Sentinel\Sentinel`  
-**Scope:** Final Runtime Acceptance, Live Infrastructure Verification & Source Archive Hygiene
+**Scope:** Sentinel 1.0 Release Closure (Workflow Hardening, Performance Optimization, Regression & Evidence)
 
 ---
 
 ## 1. Release Readiness & Verification Boundary
 
-> **Release Readiness Status: VERIFIED ON WSL2 UBUNTU 24.04 LINUX + DOCKER ENGINE 29.10.1 (LIVE POSTGRESQL 16, DEV & HARDENED mTLS COMPOSE, CHAOS, k6, AND DEPLOY/ROLLBACK ACCEPTANCE PASSED).**  
-> All code, correctness, security, release-immutability, and configuration checks executed and passed against real infrastructure in WSL2 Ubuntu 24.04 (`Docker 29.10.1`, `Compose v5.8.1`, `OpenJDK 21.0.11`, `Go 1.26.1`, `GCC 13.3.0`, `Buf 1.47.2`, `OpenSSL 3.0.13`, `k6 v2.4.0`).  
-> **Honest Remaining Scope Boundaries:**
-> 1. **GitHub Actions Runner (`.github/workflows/{ci,release}.yml`)**: Not executed on a remote GitHub-hosted runner (the extracted workspace archive has no `.git` directory or remote); all `ci.yml` `layout-and-proto`, `arbiter`, `tollgate`, `security-scans` PKI/config, and `compose-e2e` dev + mTLS steps were executed locally in WSL2.
-> 2. **Single-Host k6 Latency Thresholds**: `tests/performance/multi-gateway-hot-tenant.js` passed (`exit 0`, `192 <= 200` allowed, `0` unexpected errors); `sustained.js`, `burst.js`, and `ramp.js` completed with `100.00%` check pass and `0` unexpected errors (`2,179 req/s` peak burst), but exited `99` on strict `p95`/`p99` latency thresholds under single-host WSL2 Docker bridge contention.
+> **Baseline GitHub Actions CI (`ci.yml`):** Run [`47599344668`](https://github.com/lokeshreddygoli/sentinel/actions/runs/47599344668) at commit `e7edb4b5f165db94519d3735b981e6baab2e7110` **PASSED** all 5 jobs (`layout-and-proto`, `security-scans`, `arbiter`, `tollgate`, `compose-e2e`).  
+> **Post-Edit Local Runtime & Regression Acceptance:** All post-optimization unit, PostgreSQL 16 integration, Go `-race`, live Compose vertical-slice, 5-experiment chaos, and all 4 k6 load benchmarks (`sustained.js`, `burst.js`, `ramp.js`, `multi-gateway-hot-tenant.js`) **PASSED (`exit 0`)** on WSL2 Ubuntu 24.04 (`Docker 29.10.1`, `Go 1.26.1`, `OpenJDK 21`, `k6`).
 
 ### Status Breakdown
-- **`PASSED` (Local, Unit, Integration, Live Compose, Chaos, Deploy/Rollback & mTLS):**
-  - **Clean ZIP / Linux Bootstrap & Static Validation:** `chmod 644` stripped-permission test followed by `bash scripts/verify-all.sh` (`exit 0`, restored `+x` bits), `verify-layout.sh` (`23` required paths, `0` forbidden paths), `CR_HITS=0`, `bash -n` on all `.sh` scripts, `buf lint`, and `docker compose --profile sidecar config -q`.
-  - **Tollgate (`Go 1.26.1` Linux + `-race`):** `gofmt -l` clean, `go vet`, and `go test -race -count=1` across all 6 Go modules (`43 / 43` top-level tests + subtests, `exit 0`, zero data races), plus `0 B/op` `tokenbucket` microbenchmarks (`142.8–405.6 ns/op`).
-  - **Arbiter (`Java 21 / Gradle` + PostgreSQL 16):** `./gradlew spotlessCheck test :application:bootJar :application:integrationTest --rerun-tasks --no-daemon` (`BUILD SUCCESSFUL`, `25 / 25` tests `PASSED`: `23` unit/ArchUnit/MockMvc + `2` live `VerticalSlicePostgresIntegrationTest` on PostgreSQL 16.16 with Flyway `V1`–`V5`).
-  - **Live Dev Stack (`rel-dev-01` + `ENABLE_SIDECAR=true`):** `deploy.sh`, `verify-vertical-slice.sh`, live `tollgate-sidecar` (`/healthz`, `/readyz`, `/v1/authorize`, `/metrics`), `STRICT`/`BOUNDED_5`/`BOUNDED_20` enforcement, live cross-gateway peer borrowing, live `StreamPolicies` policy updates, tenant isolation (`403`), SSRF guard, RBAC+ABAC `max_quota_ceiling`, secret rotation, analytics/forecast/audit/export, Prometheus (`5/5` targets `UP`, `7` alert rules), Grafana datasource + dashboard, and PostgreSQL conservation (`19` `quota_windows` rows, `0` mismatches).
-  - **Live Hardened mTLS Stack (`ci-mtls-v3` + `ENABLE_SIDECAR=true`):** OpenSSL PKI strict `440`/`400` + `10001:10001` / `65534:65534` permissions + unprivileged `test ! -r` denials, `deploy.sh` mTLS rollout, HTTPS/CA-pinned `verify-vertical-slice.sh`, Prometheus mTLS+BasicAuth scraping (`5/5` targets `UP`), and negative unauthenticated (`401`) / client-cert-less TLS rejection checks (`PASSED`).
-  - **Live Docker Chaos Suite (`tests/chaos/run-chaos-suite.sh`):** All 5 fault-injection experiments (`SIGKILL tollgate-2`, `stop/start arbiter`, `restart postgres`, `network disconnect/connect tollgate-3`, `pause/unpause arbiter`) **`PASSED` (`exit 0`)**.
-  - **Live Deployment, Sidecar Transitions & Rollback (`ci-v1 -> ci-v2 -> ci-v3 -> ci-conflict -> ci-fail -> ci-v3 -> ci-v2 -> ci-v1`):** Forward sidecar enable/disable transitions (removing older sidecar when disabled), immutable-tag conflict rejection, partial rollout failure automatic rollback, and manual rollback with container `.Image` digest verification **`PASSED` (`exit 0`)**.
-- **`NOT EXECUTED` (External Runner Only):**
-  - GitHub-hosted Actions execution of `.github/workflows/{ci,release}.yml` (Trivy/gitleaks actions and GHCR image push).
+- **`PASSED` (Local, Unit, Integration, Live Compose, Chaos & k6 Performance — Post-Optimization):**
+  - **Static & Bootstrap Validation:** `bash scripts/verify-all.sh` (`exit 0`), `verify-layout.sh` (`23` required paths, `0` forbidden paths), `buf lint`, and `docker compose` dev + mTLS `--no-interpolate` config validation.
+  - **Tollgate (`Go 1.26.1` Linux + `-race`):** `gofmt`, `go vet`, and `go test -race -count=1` across all 6 Go modules (`exit 0`, zero data races), plus `tokenbucket` (`0 B/op`, `160.7–599.4 ns/op`) and `gateway/proxy` (`BenchmarkProxyAllow200WithSpool` `218.8–423.2 us/op`, `BenchmarkProxyDeny429WithSpool` `12.7–20.4 us/op`) microbenchmarks.
+  - **Arbiter (`Java 21 / Gradle` + PostgreSQL 16):** `./gradlew spotlessCheck test integrationTest --no-daemon` (`BUILD SUCCESSFUL`, all unit, ArchUnit, MockMvc, and live Testcontainers PostgreSQL 16 `VerticalSlicePostgresIntegrationTest` assertions `PASSED`).
+  - **Live Dev Compose & Chaos (`perf-bench-04`):** `scripts/verify-vertical-slice.sh` (`3x200 + 1x429`, `0+3+0+0 == 3`) and all 5 experiments in `tests/chaos/run-chaos-suite.sh` (`SIGKILL tollgate-2`, `stop/start arbiter`, `restart postgres`, `network disconnect/connect tollgate-3`, `pause/unpause arbiter`) **`PASSED` (`exit 0`)**.
+  - **k6 Performance Suite (`tests/performance/run-perf-suite.sh`):** All 4 scenarios **`PASSED` (`exit 0`)** with separated upstream (`sentinel_allowed_200`) vs rate-limited (`sentinel_denied_429`) metrics and sanitized JSON evidence in `docs/testing/evidence/`:
+    - `sustained.js`: `p95=15.74ms < 25ms`, `p99=20.76ms < 75ms`, `12,000` allowed, `0` errors.
+    - `burst.js`: `p99=96.69ms < 120ms`, `11,546.54 req/s`, `4,893` allowed, `557,516` `429`s, `0` errors.
+    - `ramp.js`: `p95=29.36ms < 40ms`, `p99=50.72ms < 100ms`, `9,340.31 req/s`, `190,301` allowed, `719,371` `429`s, `0` errors.
+    - `multi-gateway-hot-tenant.js`: `183 <= 200` allowed, `417 >= 400` denied, `0` errors.
+- **Release Workflow Hardening (`.github/workflows/release.yml`):**
+  - Removed top-level write permissions (`permissions: {}`); scoped `contents: read, actions: read` to `verify-ci`, `packages: write` to `build-scan-push`, and `contents: write` **only** to `publish-release`.
+  - Added CI-verification gate (`verify-ci`) requiring `github.sha` to be an ancestor of `origin/main` (or `origin/master`) and have a completed `success` `ci.yml` run.
+  - Added pre-publication Trivy `CRITICAL,HIGH` (`exit-code: "1"`) image vulnerability scans on all 4 built images (`sentinel-arbiter`, `sentinel-tollgate-gateway`, `sentinel-tollgate-sidecar`, `sentinel-upstream`), immutable tag collision guard, remote manifest digest cross-verification (`tag` vs `sha-<commit>`), per-image + source SPDX SBOMs, and `SHA256SUMS.txt` verification.
+- **Genuine Remaining Boundaries / Pending Release Steps:**
+  1. **Final Release Candidate CI & `v1.0.0` Tag Execution:** Pending push of the release-closure commit to `main`, CI verification on that commit, explicit approval to push `v1.0.0`, and post-release GHCR/SBOM/deployed-image verification.
+  2. **Environment Notes:** Local WSL2 Docker daemon had `ipv6: true` on `2001:db8:1::/64` causing Go/Gradle bridge download timeouts (`--network=host` used for local WSL2 builds), and Windows DrvFS paths under `/mnt/d` do not retain POSIX `0400`/`0440` modes (full `docker-compose.mtls.yml` E2E runs on Linux ext4 in `ci.yml` `compose-e2e`).
 
 ---
 
 ## 2. Clean Repository Archive Policy
-Generated build outputs (`arbiter/build/`, `arbiter/*/build/`), `.gradle/` caches, compiled non-wrapper `.jar`/`.exe` outputs, generated `.sentinel-releases/`, `infra/certificates/generated/`, `data/`, and `.vscode/` files are cleaned after verification while keeping `arbiter/gradle/wrapper/gradle-wrapper.jar`, `arbiter/gradlew*`, `proto/`, committed `tollgate/gen/sentinel/v1/` stubs, configs, tests, and documentation.
+Generated build outputs (`arbiter/build/`, `arbiter/*/build/`), `.gradle/` caches, compiled test binaries, `.sentinel-releases/`, `infra/certificates/generated/`, and `data/` are excluded/cleaned while preserving `arbiter/gradle/wrapper/gradle-wrapper.jar`, `arbiter/gradlew*`, `proto/`, committed `tollgate/gen/sentinel/v1/` stubs, reproducible acceptance scripts, sanitized evidence JSONs, configs, tests, and documentation.

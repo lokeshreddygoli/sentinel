@@ -1,17 +1,20 @@
 package proxy
 
 import (
+	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -31,6 +34,40 @@ type Config struct {
 	AlivePeersFn         func() int
 }
 
+type proxyContextKey struct{}
+
+type proxyMeta struct {
+	target      *url.URL
+	reqID       string
+	traceparent string
+	out         enforcer.Outcome
+}
+
+type copyBufferPool struct {
+	pool sync.Pool
+}
+
+func (p *copyBufferPool) Get() []byte {
+	if v := p.pool.Get(); v != nil {
+		return *v.(*[]byte)
+	}
+	b := make([]byte, 32*1024)
+	return b
+}
+
+func (p *copyBufferPool) Put(b []byte) {
+	p.pool.Put(&b)
+}
+
+var idCounter atomic.Uint64
+var idPrefix = initIDPrefix()
+
+func initIDPrefix() uint64 {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return binary.LittleEndian.Uint64(b[:])
+}
+
 // Server wraps Sentinel's local enforcement and reverse-proxy forwarding.
 type Server struct {
 	enforcer     *enforcer.Enforcer
@@ -39,8 +76,13 @@ type Server struct {
 	cfg          Config
 	trustedHosts map[string]struct{}
 	transport    *http.Transport
+	reverseProxy *httputil.ReverseProxy
+	urlCacheMu   sync.RWMutex
+	urlCache     map[string]*url.URL
 	metricsMu    sync.Mutex
 	reqTotal     *prometheus.CounterVec
+	allow200Ctr  prometheus.Counter
+	deny429Ctr   prometheus.Counter
 	enfLatency   prometheus.Histogram
 	registry     *prometheus.Registry
 }
@@ -127,24 +169,51 @@ func NewServer(enf *enforcer.Enforcer, policies *policy.Cache, cfg Config, logge
 		}, func() float64 { return float64(fn()) }))
 	}
 
-	return &Server{
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		MaxIdleConns:          1024,
+		MaxIdleConnsPerHost:   512,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: cfg.UpstreamTimeout,
+	}
+	srv := &Server{
 		enforcer:     enf,
 		policies:     policies,
 		logger:       logger,
 		cfg:          cfg,
 		trustedHosts: trusted,
-		transport: &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
-			DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-			MaxIdleConns:          256,
-			MaxIdleConnsPerHost:   64,
-			IdleConnTimeout:       90 * time.Second,
-			ResponseHeaderTimeout: cfg.UpstreamTimeout,
-		},
-		reqTotal:   reqTotal,
-		enfLatency: enfLatency,
-		registry:   reg,
+		transport:    transport,
+		urlCache:     make(map[string]*url.URL),
+		reqTotal:     reqTotal,
+		allow200Ctr:  reqTotal.WithLabelValues("allow", "200"),
+		deny429Ctr:   reqTotal.WithLabelValues("deny", "429"),
+		enfLatency:   enfLatency,
+		registry:     reg,
 	}
+	srv.reverseProxy = &httputil.ReverseProxy{
+		Transport:  transport,
+		BufferPool: &copyBufferPool{},
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			meta := pr.In.Context().Value(proxyContextKey{}).(proxyMeta)
+			pr.SetURL(meta.target)
+			pr.Out.Host = meta.target.Host
+			pr.Out.URL.Path = pr.In.URL.Path
+			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
+			pr.Out.Header.Set("X-Request-ID", meta.reqID)
+			pr.Out.Header.Set("traceparent", meta.traceparent)
+			pr.Out.Header.Set("X-Sentinel-Tenant-Id", meta.out.TenantID)
+			pr.Out.Header.Set("X-Sentinel-Route-Id", meta.out.RouteID)
+			pr.Out.Header.Set("X-Sentinel-Policy-Id", meta.out.PolicyID)
+			pr.SetXForwarded()
+		},
+		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
+			meta := req.Context().Value(proxyContextKey{}).(proxyMeta)
+			srv.logger.Error("upstream proxy failure", "upstream", meta.target.String(), "error", proxyErr, "requestId", meta.reqID)
+			writeJSONError(rw, http.StatusBadGateway, "UPSTREAM_UNAVAILABLE", "Upstream API request failed", meta.reqID)
+		},
+	}
+	return srv
 }
 
 // Handler returns the main HTTP handler for client traffic plus /healthz, /readyz, and /metrics.
@@ -210,16 +279,20 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	enforcer.WriteRateLimitHeaders(w.Header(), out)
 
 	if !out.Allowed {
-		s.reqTotal.WithLabelValues("deny", fmt.Sprintf("%d", out.StatusCode)).Inc()
-		s.logger.Info("request denied",
-			"status", out.StatusCode,
-			"errorCode", out.ErrorCode,
-			"method", r.Method,
-			"path", r.URL.Path,
-			"tenantId", out.TenantID,
-			"requestId", reqID,
-			"traceId", traceID,
-		)
+		if out.StatusCode == http.StatusTooManyRequests {
+			s.deny429Ctr.Inc()
+		} else {
+			s.reqTotal.WithLabelValues("deny", statusCodeStr(out.StatusCode)).Inc()
+			s.logger.Info("request denied",
+				"status", out.StatusCode,
+				"errorCode", out.ErrorCode,
+				"method", r.Method,
+				"path", r.URL.Path,
+				"tenantId", out.TenantID,
+				"requestId", reqID,
+				"traceId", traceID,
+			)
+		}
 		writeJSONError(w, out.StatusCode, out.ErrorCode, out.Message, reqID)
 		return
 	}
@@ -232,32 +305,24 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.reqTotal.WithLabelValues("allow", "200").Inc()
-	rp := &httputil.ReverseProxy{
-		Transport: s.transport,
-		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetURL(target)
-			pr.Out.Host = target.Host
-			pr.Out.URL.Path = r.URL.Path
-			pr.Out.URL.RawQuery = r.URL.RawQuery
-			pr.Out.Header.Set("X-Request-ID", reqID)
-			pr.Out.Header.Set("traceparent", traceparent)
-			pr.Out.Header.Set("X-Sentinel-Tenant-Id", out.TenantID)
-			pr.Out.Header.Set("X-Sentinel-Route-Id", out.RouteID)
-			pr.Out.Header.Set("X-Sentinel-Policy-Id", out.PolicyID)
-			// Strip client authorization header before forwarding if desired? Keep or strip?
-			// Keeping Authorization or stripping depends on upstream; preserve X-Forwarded-* via SetXForwarded.
-			pr.SetXForwarded()
-		},
-		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
-			s.logger.Error("upstream proxy failure", "upstream", target.String(), "error", proxyErr, "requestId", reqID)
-			writeJSONError(rw, http.StatusBadGateway, "UPSTREAM_UNAVAILABLE", "Upstream API request failed", reqID)
-		},
-	}
-	rp.ServeHTTP(w, r)
+	s.allow200Ctr.Inc()
+	ctx := context.WithValue(r.Context(), proxyContextKey{}, proxyMeta{
+		target:      target,
+		reqID:       reqID,
+		traceparent: traceparent,
+		out:         out,
+	})
+	s.reverseProxy.ServeHTTP(w, r.WithContext(ctx))
 }
 
 func (s *Server) validateUpstream(raw string) (*url.URL, error) {
+	s.urlCacheMu.RLock()
+	if cached, ok := s.urlCache[raw]; ok {
+		s.urlCacheMu.RUnlock()
+		return cached, nil
+	}
+	s.urlCacheMu.RUnlock()
+
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
 		return nil, err
@@ -275,36 +340,81 @@ func (s *Server) validateUpstream(raw string) (*url.URL, error) {
 	if host == "169.254.169.254" || host == "metadata.google.internal" {
 		return nil, fmt.Errorf("metadata endpoint forbidden")
 	}
-	if _, ok := s.trustedHosts[host]; ok {
-		return u, nil
-	}
-	if !s.cfg.AllowPrivateUpstream {
+	if _, ok := s.trustedHosts[host]; !ok && !s.cfg.AllowPrivateUpstream {
 		return nil, fmt.Errorf("upstream host %q not in allowlist", host)
 	}
+	if len(raw) <= 1024 {
+		s.urlCacheMu.Lock()
+		if len(s.urlCache) >= 4096 {
+			clear(s.urlCache)
+		}
+		s.urlCache[raw] = u
+		s.urlCacheMu.Unlock()
+	}
 	return u, nil
+}
+
+var errBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 256)
+		return &b
+	},
 }
 
 func writeJSONError(w http.ResponseWriter, status int, code, msg, reqID string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"errorCode": code,
-		"message":   msg,
-		"requestId": reqID,
-		"timestamp": time.Now().UTC().Format(time.RFC3339Nano),
-	})
+	bp := errBufPool.Get().(*[]byte)
+	b := (*bp)[:0]
+	b = append(b, `{"errorCode":`...)
+	b = strconv.AppendQuote(b, code)
+	b = append(b, `,"message":`...)
+	b = strconv.AppendQuote(b, msg)
+	b = append(b, `,"requestId":`...)
+	b = strconv.AppendQuote(b, reqID)
+	b = append(b, `,"timestamp":"`...)
+	b = time.Now().UTC().AppendFormat(b, time.RFC3339Nano)
+	b = append(b, `"}`...)
+	_, _ = w.Write(b)
+	if cap(b) <= 4096 {
+		*bp = b
+		errBufPool.Put(bp)
+	}
+}
+
+func statusCodeStr(code int) string {
+	switch code {
+	case http.StatusTooManyRequests:
+		return "429"
+	case http.StatusUnauthorized:
+		return "401"
+	case http.StatusForbidden:
+		return "403"
+	case http.StatusNotFound:
+		return "404"
+	case http.StatusServiceUnavailable:
+		return "503"
+	default:
+		return fmt.Sprintf("%d", code)
+	}
 }
 
 func extractTraceID(traceparent string) string {
-	parts := strings.Split(traceparent, "-")
-	if len(parts) == 4 && len(parts[1]) == 32 {
-		return parts[1]
+	if len(traceparent) >= 55 && traceparent[2] == '-' && traceparent[35] == '-' {
+		return traceparent[3:35]
 	}
 	return randomHex(16)
 }
 
 func randomHex(nBytes int) string {
-	b := make([]byte, nBytes)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
+	seq := idCounter.Add(1)
+	var buf [16]byte
+	binary.LittleEndian.PutUint64(buf[0:8], idPrefix^seq)
+	binary.LittleEndian.PutUint64(buf[8:16], seq*0x9e3779b97f4a7c15)
+	if nBytes <= len(buf) {
+		return hex.EncodeToString(buf[:nBytes])
+	}
+	out := make([]byte, nBytes)
+	copy(out, buf[:])
+	return hex.EncodeToString(out)
 }

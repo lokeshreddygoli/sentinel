@@ -16,12 +16,17 @@ This directory contains reproducible [k6](https://k6.io) load test scenarios tar
 ## Execution
 
 ```bash
-# Default targets http://localhost:8080 (Arbiter) and http://localhost:8081..8083 (Tollgate)
+# Reproducible full suite (with CPU isolation & direct container IP when running on Docker host)
+EVIDENCE_DIR=docs/testing/evidence bash tests/performance/run-perf-suite.sh
+
+# Or run individual scripts targeting http://localhost:8080 (Arbiter) and http://localhost:8081..8083 (Tollgate)
 k6 run tests/performance/sustained.js
 k6 run tests/performance/burst.js
 k6 run tests/performance/ramp.js
 k6 run tests/performance/multi-gateway-hot-tenant.js
 ```
+
+All scenarios emit separate metrics in [common.js](common.js) for successful upstream requests (`sentinel_allowed_200`, `sentinel_allowed_duration_ms`, `sentinel_upstream_success_rate`) versus rate-limited shedding (`sentinel_denied_429`, `sentinel_denied_429_duration_ms`).
 
 Custom environment overrides:
 - `ARBITER_URL` (default `http://localhost:8080`)

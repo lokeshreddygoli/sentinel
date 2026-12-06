@@ -20,6 +20,20 @@ func main() {
 		addr = ":8085"
 	}
 
+	type upstreamResponse struct {
+		Service     string `json:"service"`
+		Seq         int64  `json:"seq"`
+		Method      string `json:"method"`
+		Path        string `json:"path"`
+		Query       string `json:"query"`
+		TenantID    string `json:"tenantId"`
+		RouteID     string `json:"routeId"`
+		PolicyID    string `json:"policyId"`
+		RequestID   string `json:"requestId"`
+		Traceparent string `json:"traceparent"`
+		Timestamp   string `json:"timestamp"`
+	}
+
 	var count atomic.Int64
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -31,19 +45,20 @@ func main() {
 		seq := count.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"service":     "sentinel-upstream",
-			"seq":         seq,
-			"method":      r.Method,
-			"path":        r.URL.Path,
-			"query":       r.URL.RawQuery,
-			"tenantId":    r.Header.Get("X-Sentinel-Tenant-Id"),
-			"routeId":     r.Header.Get("X-Sentinel-Route-Id"),
-			"policyId":    r.Header.Get("X-Sentinel-Policy-Id"),
-			"requestId":   r.Header.Get("X-Request-ID"),
-			"traceparent": r.Header.Get("traceparent"),
-			"timestamp":   time.Now().UTC().Format(time.RFC3339Nano),
+		raw, _ := json.Marshal(upstreamResponse{
+			Service:     "sentinel-upstream",
+			Seq:         seq,
+			Method:      r.Method,
+			Path:        r.URL.Path,
+			Query:       r.URL.RawQuery,
+			TenantID:    r.Header.Get("X-Sentinel-Tenant-Id"),
+			RouteID:     r.Header.Get("X-Sentinel-Route-Id"),
+			PolicyID:    r.Header.Get("X-Sentinel-Policy-Id"),
+			RequestID:   r.Header.Get("X-Request-ID"),
+			Traceparent: r.Header.Get("traceparent"),
+			Timestamp:   time.Now().UTC().Format(time.RFC3339Nano),
 		})
+		_, _ = w.Write(raw)
 	})
 
 	srv := &http.Server{

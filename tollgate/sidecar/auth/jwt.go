@@ -47,6 +47,13 @@ type jwkKey struct {
 	E   string `json:"e"`
 }
 
+type cachedToken struct {
+	claims     Claims
+	expiresAt  time.Time
+	notBefore  time.Time
+	keyVersion uint64
+}
+
 // Verifier validates RS256 OAuth2 access tokens locally using cached JWKS public keys.
 type Verifier struct {
 	jwksURL    string
@@ -54,8 +61,12 @@ type Verifier struct {
 	audience   string
 	httpClient *http.Client
 
-	mu   sync.RWMutex
-	keys map[string]*rsa.PublicKey
+	mu         sync.RWMutex
+	keys       map[string]*rsa.PublicKey
+	keyVersion uint64
+
+	cacheMu    sync.RWMutex
+	tokenCache map[string]cachedToken
 }
 
 // NewVerifier creates a local JWT verifier backed by Arbiter's JWKS endpoint.
@@ -72,6 +83,7 @@ func NewVerifier(jwksURL, issuer, audience string, httpClient *http.Client) *Ver
 		audience:   audience,
 		httpClient: httpClient,
 		keys:       make(map[string]*rsa.PublicKey),
+		tokenCache: make(map[string]cachedToken),
 	}
 }
 
@@ -110,7 +122,12 @@ func (v *Verifier) SetKeysForTest(keys map[string]*rsa.PublicKey) {
 	for k, val := range keys {
 		v.keys[k] = val
 	}
+	v.keyVersion++
 	v.mu.Unlock()
+
+	v.cacheMu.Lock()
+	clear(v.tokenCache)
+	v.cacheMu.Unlock()
 }
 
 // RefreshJWKS fetches and parses RSA public keys from the configured JWKS endpoint.
@@ -158,7 +175,12 @@ func (v *Verifier) RefreshJWKS(ctx context.Context) error {
 
 	v.mu.Lock()
 	v.keys = parsed
+	v.keyVersion++
 	v.mu.Unlock()
+
+	v.cacheMu.Lock()
+	clear(v.tokenCache)
+	v.cacheMu.Unlock()
 	return nil
 }
 
@@ -207,9 +229,17 @@ func (v *Verifier) VerifyToken(tokenStr string) (Claims, error) {
 func (v *Verifier) VerifyTokenAt(tokenStr string, now time.Time) (Claims, error) {
 	v.mu.RLock()
 	keyCount := len(v.keys)
+	keyVer := v.keyVersion
 	v.mu.RUnlock()
 	if keyCount == 0 {
 		return Claims{}, ErrNoSigningKeys
+	}
+
+	v.cacheMu.RLock()
+	entry, hit := v.tokenCache[tokenStr]
+	v.cacheMu.RUnlock()
+	if hit && entry.keyVersion == keyVer && now.Before(entry.expiresAt) && (entry.notBefore.IsZero() || !now.Before(entry.notBefore)) {
+		return entry.claims, nil
 	}
 
 	opts := []jwt.ParserOption{
@@ -264,12 +294,32 @@ func (v *Verifier) VerifyTokenAt(tokenStr string, now time.Time) (Claims, error)
 		}
 	}
 
-	return Claims{
+	claims := Claims{
 		TenantID: tenantID,
 		ClientID: clientID,
 		JTI:      jti,
 		Roles:    roles,
-	}, nil
+	}
+	if len(tokenStr) <= 8192 {
+		if expClaim, expErr := mapClaims.GetExpirationTime(); expErr == nil && expClaim != nil && expClaim.Time.After(now) {
+			var nbf time.Time
+			if nbfClaim, nbfErr := mapClaims.GetNotBefore(); nbfErr == nil && nbfClaim != nil {
+				nbf = nbfClaim.Time
+			}
+			v.cacheMu.Lock()
+			if len(v.tokenCache) >= 10000 {
+				clear(v.tokenCache)
+			}
+			v.tokenCache[tokenStr] = cachedToken{
+				claims:     claims,
+				expiresAt:  expClaim.Time,
+				notBefore:  nbf,
+				keyVersion: keyVer,
+			}
+			v.cacheMu.Unlock()
+		}
+	}
+	return claims, nil
 }
 
 func parseRSAPublicKey(nB64, eB64 string) (*rsa.PublicKey, error) {

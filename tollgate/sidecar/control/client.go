@@ -471,8 +471,15 @@ func (c *Client) desiredChunk(quotaLimit int64) int64 {
 	if quotaLimit <= 0 {
 		return 0
 	}
-	if c.cfg.DefaultChunkSize < quotaLimit {
-		return c.cfg.DefaultChunkSize
+	chunk := c.cfg.DefaultChunkSize
+	if scaled := quotaLimit / 50; scaled > chunk {
+		chunk = scaled
+		if chunk > 2000 {
+			chunk = 2000
+		}
+	}
+	if chunk < quotaLimit {
+		return chunk
 	}
 	return quotaLimit
 }

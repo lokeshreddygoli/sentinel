@@ -119,7 +119,8 @@ func main() {
 		logger.Error("failed to initialize usage spool", "error", err)
 		os.Exit(1)
 	}
-	reporter := usage.NewReporter(spool, ctrlClient, gatewayID, nodeEpoch, 50, 500*time.Millisecond)
+	defer spool.Close()
+	reporter := usage.NewReporter(spool, ctrlClient, gatewayID, nodeEpoch, 500, 500*time.Millisecond)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

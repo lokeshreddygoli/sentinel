@@ -8,11 +8,17 @@ import com.sentinel.arbiter.common.port.UsageAggregateQueryPort;
 import com.sentinel.arbiter.common.time.TimeProvider;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
+import java.sql.PreparedStatement;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -99,6 +105,25 @@ public class UsageIngestionService implements UsageAggregateQueryPort {
       long totalCost,
       long avgLatencyMicros) {}
 
+  private record ValidatedEvent(
+      String eventId,
+      String effectiveGateway,
+      long effectiveEpoch,
+      long sequenceNo,
+      UUID tenantUuid,
+      UsageEventInput input) {}
+
+  private record AggregateKey(
+      UUID tenantId, String routeKey, Instant bucketStart, int bucketSeconds) {}
+
+  private static final class AggregateAccumulator {
+    UUID policyId;
+    long allowedCount;
+    long deniedCount;
+    long totalCost;
+    long totalLatencyMicros;
+  }
+
   @Transactional
   public BatchIngestResult ingestBatch(
       String gatewayId, long nodeEpoch, List<UsageEventInput> events) {
@@ -110,6 +135,10 @@ public class UsageIngestionService implements UsageAggregateQueryPort {
     List<String> ackedIds = new ArrayList<>();
     List<String> quarantinedIds = new ArrayList<>();
     List<String> retryableIds = new ArrayList<>();
+
+    Map<UUID, Boolean> tenantExistsCache = new HashMap<>();
+    List<ValidatedEvent> candidates = new ArrayList<>(events.size());
+    Set<String> seenBatchKeys = new HashSet<>(events.size());
 
     for (UsageEventInput ev : events) {
       String effectiveGateway =
@@ -148,7 +177,10 @@ public class UsageIngestionService implements UsageAggregateQueryPort {
       }
 
       UUID tenantUuid = UUID.fromString(ev.tenantId());
-      if (policyLookup.findTenantStatus(tenantUuid).isEmpty()) {
+      boolean tenantKnown =
+          tenantExistsCache.computeIfAbsent(
+              tenantUuid, tid -> policyLookup.findTenantStatus(tid).isPresent());
+      if (!tenantKnown) {
         quarantineEvent(effectiveGateway, effectiveEpoch, ev, "Unknown tenant_id: " + tenantUuid);
         quarantined++;
         quarantinedCounter.increment();
@@ -160,31 +192,45 @@ public class UsageIngestionService implements UsageAggregateQueryPort {
         continue;
       }
 
-      int inserted =
-          jdbc.update(
-              """
-              INSERT INTO usage_dedup_keys (gateway_id, node_epoch, sequence_no, occurred_at)
-              VALUES (?, ?, ?, ?)
-              ON CONFLICT (gateway_id, node_epoch, sequence_no) DO NOTHING
-              """,
-              effectiveGateway,
-              effectiveEpoch,
-              ev.sequenceNo(),
-              Timestamp.from(ev.occurredAt()));
-
-      if (inserted == 0) {
+      String dedupKey = effectiveGateway + "\0" + effectiveEpoch + "\0" + ev.sequenceNo();
+      if (!seenBatchKeys.add(dedupKey)) {
         deduped++;
         deduplicatedCounter.increment();
+        ackedIds.add(evId);
       } else {
-        persistUsageAndAggregates(effectiveGateway, effectiveEpoch, tenantUuid, ev);
-        accepted++;
-        acceptedCounter.increment();
+        candidates.add(
+            new ValidatedEvent(
+                evId, effectiveGateway, effectiveEpoch, ev.sequenceNo(), tenantUuid, ev));
       }
-      ackedIds.add(evId);
 
       if (ev.sequenceNo() > highestSeq) {
         highestSeq = ev.sequenceNo();
       }
+    }
+
+    if (!candidates.isEmpty()) {
+      Set<String> newlyInsertedKeys = insertDedupKeysBatch(candidates);
+      List<ValidatedEvent> acceptedEvents = new ArrayList<>(newlyInsertedKeys.size());
+      for (ValidatedEvent cand : candidates) {
+        String dedupKey =
+            cand.effectiveGateway() + "\0" + cand.effectiveEpoch() + "\0" + cand.sequenceNo();
+        if (newlyInsertedKeys.contains(dedupKey)) {
+          acceptedEvents.add(cand);
+          accepted++;
+        } else {
+          deduped++;
+        }
+        ackedIds.add(cand.eventId());
+      }
+      if (deduped > 0) {
+        deduplicatedCounter.increment(deduped);
+      }
+      if (!acceptedEvents.isEmpty()) {
+        persistUsageAndAggregatesBatch(acceptedEvents);
+        acceptedCounter.increment(acceptedEvents.size());
+      }
+    } else if (deduped > 0) {
+      deduplicatedCounter.increment(deduped);
     }
 
     return new BatchIngestResult(
@@ -198,77 +244,115 @@ public class UsageIngestionService implements UsageAggregateQueryPort {
         retryableIds);
   }
 
-  private void persistUsageAndAggregates(
-      String gatewayId, long nodeEpoch, UUID tenantUuid, UsageEventInput ev) {
-    UUID routeUuid = parseOptionalUuid(ev.routeId());
-    UUID policyUuid = parseOptionalUuid(ev.policyId());
-    UUID leaseUuid = parseOptionalUuid(ev.leaseId());
-    Timestamp occurredTs = Timestamp.from(ev.occurredAt());
+  private Set<String> insertDedupKeysBatch(List<ValidatedEvent> candidates) {
+    String[] gateways = new String[candidates.size()];
+    Long[] epochs = new Long[candidates.size()];
+    Long[] sequences = new Long[candidates.size()];
+    Timestamp[] timestamps = new Timestamp[candidates.size()];
+    for (int i = 0; i < candidates.size(); i++) {
+      ValidatedEvent c = candidates.get(i);
+      gateways[i] = c.effectiveGateway();
+      epochs[i] = c.effectiveEpoch();
+      sequences[i] = c.sequenceNo();
+      timestamps[i] = Timestamp.from(c.input().occurredAt());
+    }
 
-    jdbc.update(
+    Set<String> inserted = new HashSet<>(candidates.size());
+    jdbc.query(
+        con -> {
+          PreparedStatement ps =
+              con.prepareStatement(
+                  """
+                  INSERT INTO usage_dedup_keys (gateway_id, node_epoch, sequence_no, occurred_at)
+                  SELECT t.gateway_id, t.node_epoch, t.sequence_no, t.occurred_at
+                  FROM unnest(?::text[], ?::bigint[], ?::bigint[], ?::timestamptz[])
+                    AS t(gateway_id, node_epoch, sequence_no, occurred_at)
+                  ON CONFLICT (gateway_id, node_epoch, sequence_no) DO NOTHING
+                  RETURNING gateway_id, node_epoch, sequence_no
+                  """);
+          ps.setArray(1, con.createArrayOf("text", gateways));
+          ps.setArray(2, con.createArrayOf("bigint", epochs));
+          ps.setArray(3, con.createArrayOf("bigint", sequences));
+          ps.setArray(4, con.createArrayOf("timestamptz", timestamps));
+          return ps;
+        },
+        rs -> {
+          inserted.add(
+              rs.getString("gateway_id")
+                  + "\0"
+                  + rs.getLong("node_epoch")
+                  + "\0"
+                  + rs.getLong("sequence_no"));
+        });
+    return inserted;
+  }
+
+  private void persistUsageAndAggregatesBatch(List<ValidatedEvent> acceptedEvents) {
+    jdbc.batchUpdate(
         """
         INSERT INTO usage_events (
             id, event_id, gateway_id, node_epoch, sequence_no, tenant_id, route_id, policy_id,
             lease_id, cost, allowed, status_code, critical, latency_micros, trace_id, request_id, occurred_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        UUID.randomUUID(),
-        ev.eventId() != null ? ev.eventId() : gatewayId + ":" + nodeEpoch + ":" + ev.sequenceNo(),
-        gatewayId,
-        nodeEpoch,
-        ev.sequenceNo(),
-        tenantUuid,
-        routeUuid,
-        policyUuid,
-        leaseUuid,
-        ev.cost(),
-        ev.allowed(),
-        ev.statusCode(),
-        ev.critical(),
-        Math.max(0L, ev.latencyMicros()),
-        ev.traceId(),
-        ev.requestId(),
-        occurredTs);
+        acceptedEvents,
+        500,
+        (ps, cand) -> {
+          UsageEventInput ev = cand.input();
+          ps.setObject(1, UUID.randomUUID());
+          ps.setString(2, cand.eventId());
+          ps.setString(3, cand.effectiveGateway());
+          ps.setLong(4, cand.effectiveEpoch());
+          ps.setLong(5, cand.sequenceNo());
+          ps.setObject(6, cand.tenantUuid());
+          ps.setObject(7, parseOptionalUuid(ev.routeId()));
+          ps.setObject(8, parseOptionalUuid(ev.policyId()));
+          ps.setObject(9, parseOptionalUuid(ev.leaseId()));
+          ps.setLong(10, ev.cost());
+          ps.setBoolean(11, ev.allowed());
+          ps.setInt(12, ev.statusCode());
+          ps.setBoolean(13, ev.critical());
+          ps.setLong(14, Math.max(0L, ev.latencyMicros()));
+          ps.setString(15, ev.traceId());
+          ps.setString(16, ev.requestId());
+          ps.setTimestamp(17, Timestamp.from(ev.occurredAt()));
+        });
 
-    String routeKey = routeUuid != null ? routeUuid.toString() : "__tenant__";
-    long allowedDelta = ev.allowed() ? 1L : 0L;
-    long deniedDelta = ev.allowed() ? 0L : 1L;
-    long costDelta = ev.allowed() ? ev.cost() : 0L;
-    long latencyDelta = Math.max(0L, ev.latencyMicros());
+    Map<AggregateKey, AggregateAccumulator> rollup = new LinkedHashMap<>();
+    for (ValidatedEvent cand : acceptedEvents) {
+      UsageEventInput ev = cand.input();
+      UUID routeUuid = parseOptionalUuid(ev.routeId());
+      UUID policyUuid = parseOptionalUuid(ev.policyId());
+      String routeKey = routeUuid != null ? routeUuid.toString() : "__tenant__";
+      long allowedDelta = ev.allowed() ? 1L : 0L;
+      long deniedDelta = ev.allowed() ? 0L : 1L;
+      long costDelta = ev.allowed() ? ev.cost() : 0L;
+      long latencyDelta = Math.max(0L, ev.latencyMicros());
 
-    upsertAggregateBucket(
-        tenantUuid,
-        routeKey,
-        policyUuid,
-        ev.occurredAt().truncatedTo(ChronoUnit.MINUTES),
-        60,
-        allowedDelta,
-        deniedDelta,
-        costDelta,
-        latencyDelta);
-    upsertAggregateBucket(
-        tenantUuid,
-        routeKey,
-        policyUuid,
-        ev.occurredAt().truncatedTo(ChronoUnit.HOURS),
-        3600,
-        allowedDelta,
-        deniedDelta,
-        costDelta,
-        latencyDelta);
-  }
+      accumulateBucket(
+          rollup,
+          new AggregateKey(
+              cand.tenantUuid(), routeKey, ev.occurredAt().truncatedTo(ChronoUnit.MINUTES), 60),
+          policyUuid,
+          allowedDelta,
+          deniedDelta,
+          costDelta,
+          latencyDelta);
+      accumulateBucket(
+          rollup,
+          new AggregateKey(
+              cand.tenantUuid(), routeKey, ev.occurredAt().truncatedTo(ChronoUnit.HOURS), 3600),
+          policyUuid,
+          allowedDelta,
+          deniedDelta,
+          costDelta,
+          latencyDelta);
+    }
 
-  private void upsertAggregateBucket(
-      UUID tenantId,
-      String routeKey,
-      UUID policyId,
-      Instant bucketStart,
-      int bucketSeconds,
-      long allowedDelta,
-      long deniedDelta,
-      long costDelta,
-      long latencyDelta) {
-    jdbc.update(
+    Timestamp updatedAt = Timestamp.from(clock.now());
+    List<Map.Entry<AggregateKey, AggregateAccumulator>> entries =
+        new ArrayList<>(rollup.entrySet());
+    jdbc.batchUpdate(
         """
         INSERT INTO usage_aggregates (
             tenant_id, route_key, policy_id, bucket_start, bucket_seconds,
@@ -283,16 +367,40 @@ public class UsageIngestionService implements UsageAggregateQueryPort {
             total_latency_micros = usage_aggregates.total_latency_micros + EXCLUDED.total_latency_micros,
             updated_at = EXCLUDED.updated_at
         """,
-        tenantId,
-        routeKey,
-        policyId,
-        Timestamp.from(bucketStart),
-        bucketSeconds,
-        allowedDelta,
-        deniedDelta,
-        costDelta,
-        latencyDelta,
-        Timestamp.from(clock.now()));
+        entries,
+        500,
+        (ps, entry) -> {
+          AggregateKey k = entry.getKey();
+          AggregateAccumulator acc = entry.getValue();
+          ps.setObject(1, k.tenantId());
+          ps.setString(2, k.routeKey());
+          ps.setObject(3, acc.policyId);
+          ps.setTimestamp(4, Timestamp.from(k.bucketStart()));
+          ps.setInt(5, k.bucketSeconds());
+          ps.setLong(6, acc.allowedCount);
+          ps.setLong(7, acc.deniedCount);
+          ps.setLong(8, acc.totalCost);
+          ps.setLong(9, acc.totalLatencyMicros);
+          ps.setTimestamp(10, updatedAt);
+        });
+  }
+
+  private static void accumulateBucket(
+      Map<AggregateKey, AggregateAccumulator> rollup,
+      AggregateKey key,
+      UUID policyId,
+      long allowedDelta,
+      long deniedDelta,
+      long costDelta,
+      long latencyDelta) {
+    AggregateAccumulator acc = rollup.computeIfAbsent(key, ignored -> new AggregateAccumulator());
+    if (policyId != null) {
+      acc.policyId = policyId;
+    }
+    acc.allowedCount += allowedDelta;
+    acc.deniedCount += deniedDelta;
+    acc.totalCost += costDelta;
+    acc.totalLatencyMicros += latencyDelta;
   }
 
   private void quarantineEvent(
@@ -483,8 +591,19 @@ public class UsageIngestionService implements UsageAggregateQueryPort {
             input.sequenceNo(),
             Timestamp.from(input.occurredAt()));
     if (inserted == 1) {
-      persistUsageAndAggregates(
-          failed.gatewayId(), input.nodeEpoch(), UUID.fromString(input.tenantId()), input);
+      String evId =
+          (input.eventId() != null && !input.eventId().isBlank())
+              ? input.eventId()
+              : failed.gatewayId() + ":" + input.nodeEpoch() + ":" + input.sequenceNo();
+      persistUsageAndAggregatesBatch(
+          List.of(
+              new ValidatedEvent(
+                  evId,
+                  failed.gatewayId(),
+                  input.nodeEpoch(),
+                  input.sequenceNo(),
+                  UUID.fromString(input.tenantId()),
+                  input)));
     }
     jdbc.update(
         "UPDATE failed_events SET status = 'REPLAYED', retry_count = retry_count + 1, last_retried_at = ? WHERE id = ?",

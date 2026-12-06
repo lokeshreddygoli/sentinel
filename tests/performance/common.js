@@ -1,11 +1,14 @@
 import http from 'k6/http';
 import encoding from 'k6/encoding';
 import { check, sleep } from 'k6';
-import { Counter } from 'k6/metrics';
+import { Counter, Rate, Trend } from 'k6/metrics';
 
 export const allowedRequests = new Counter('sentinel_allowed_200');
 export const rateLimitedRequests = new Counter('sentinel_denied_429');
 export const unexpectedErrors = new Counter('sentinel_unexpected_errors');
+export const allowedDurationMs = new Trend('sentinel_allowed_duration_ms', true);
+export const rateLimitedDurationMs = new Trend('sentinel_denied_429_duration_ms', true);
+export const upstreamSuccessRate = new Rate('sentinel_upstream_success_rate');
 
 export function envConfig() {
   return {
@@ -110,13 +113,19 @@ export function provisionScenario(cfg, name, rps, burst, quotaLimit, windowSecon
 export function hitGateway(url, accessToken, id) {
   const res = http.get(`${url}/api/v1/perf/${id}`, {
     headers: { Authorization: `Bearer ${accessToken}` },
+    tags: { name: `${url}/api/v1/perf/:id` },
   });
   if (res.status === 200) {
     allowedRequests.add(1);
+    allowedDurationMs.add(res.timings.duration);
+    upstreamSuccessRate.add(true);
   } else if (res.status === 429) {
     rateLimitedRequests.add(1);
+    rateLimitedDurationMs.add(res.timings.duration);
+    upstreamSuccessRate.add(false);
   } else {
     unexpectedErrors.add(1);
+    upstreamSuccessRate.add(false);
   }
   check(res, {
     'status is 200 or 429': (r) => r.status === 200 || r.status === 429,
