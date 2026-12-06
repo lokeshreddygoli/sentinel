@@ -222,5 +222,5 @@ jobs:
             fi
             sleep 2
           done
-          docker compose -f infra/docker-compose/docker-compose.yml -f infra/docker-compose/docker-compose.mtls.yml --profile sidecar down -v
+          SENTINEL_IMAGE_TAG="ci-mtls-v1" docker compose -f infra/docker-compose/docker-compose.yml -f infra/docker-compose/docker-compose.mtls.yml --profile sidecar down -v
           sudo rm -rf infra/certificates/generated .sentinel-releases
