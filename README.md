@@ -296,7 +296,7 @@ Sentinel is a functional **release candidate**, with reported live development a
 
 <div align="center">
 
-### Built by Lokesh Reddy
+### Built by Lokesh Reddy & Tejaswini
 
 Computer Science undergraduate · VIT-AP
 
