@@ -56,6 +56,3 @@ infra/certificates/generated/
 *.crt
 *.csr
 *.srl
-
-#docs
-docs
