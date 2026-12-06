@@ -1,0 +1,24 @@
+# Explicitly isolated development profile (SPRING_PROFILES_ACTIVE=dev).
+# Contains dev-only credentials and local loopback defaults that are rejected in production.
+spring:
+  datasource:
+    url: ${POSTGRES_URL:jdbc:postgresql://localhost:5432/sentinel}
+    username: ${POSTGRES_USER:sentinel}
+    password: ${POSTGRES_PASSWORD:sentinel-dev-password}
+
+sentinel:
+  grpc:
+    port: ${SENTINEL_GRPC_PORT:9090}
+    allow-insecure-dev-auth: ${SENTINEL_GRPC_ALLOW_INSECURE_DEV_AUTH:true}
+    shared-secret: ${SENTINEL_GRPC_SHARED_SECRET:sentinel-dev-gateway-secret}
+    tls:
+      enabled: ${SENTINEL_GRPC_TLS_ENABLED:false}
+  security:
+    issuer-uri: ${SENTINEL_ISSUER_URI:https://arbiter.sentinel.local}
+    token-ttl-minutes: ${SENTINEL_TOKEN_TTL_MINUTES:10}
+    admin-username: ${SENTINEL_ADMIN_USERNAME:sentinel-admin}
+    admin-password: ${SENTINEL_ADMIN_PASSWORD:dev-only-admin-secret}
+    metrics-username: ${SENTINEL_METRICS_USERNAME:prometheus-scraper}
+    metrics-password: ${SENTINEL_METRICS_PASSWORD:dev-metrics-scrape-secret}
+    trusted-upstream-hosts: ${SENTINEL_TRUSTED_UPSTREAMS:upstream,localhost,127.0.0.1}
+    allow-private-upstreams: ${SENTINEL_ALLOW_PRIVATE_UPSTREAMS:false}

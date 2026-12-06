@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+    <conversionRule conversionWord="redactedJsonMsg"
+                    class="com.sentinel.arbiter.app.config.RedactingJsonMessageConverter"/>
+
+    <springProfile name="test">
+        <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+            <encoder>
+                <pattern>%d{ISO8601} %-5level [%thread] %logger{36} trace_id=%X{trace_id:-} request_id=%X{request_id:-} - %msg%n</pattern>
+            </encoder>
+        </appender>
+        <root level="INFO">
+            <appender-ref ref="CONSOLE"/>
+        </root>
+    </springProfile>
+
+    <springProfile name="!test">
+        <appender name="JSON_CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+            <encoder>
+                <pattern>{"timestamp":"%d{yyyy-MM-dd'T'HH:mm:ss.SSSX,UTC}","level":"%-5level","service":"arbiter","thread":"%thread","logger":"%logger{36}","trace_id":"%X{trace_id:-}","span_id":"%X{span_id:-}","request_id":"%X{request_id:-}","tenant_id":"%X{tenant_id:-}","gateway_id":"%X{gateway_id:-}","message":"%redactedJsonMsg"}%n</pattern>
+            </encoder>
+        </appender>
+        <root level="INFO">
+            <appender-ref ref="JSON_CONSOLE"/>
+        </root>
+    </springProfile>
+</configuration>

@@ -1,0 +1,15 @@
+# Isolated test profile used by Spring Boot unit/integration tests.
+sentinel:
+  grpc:
+    port: -1
+    allow-insecure-dev-auth: true
+    shared-secret: sentinel-test-gateway-secret
+    tls:
+      enabled: false
+  security:
+    issuer-uri: https://arbiter.sentinel.local
+    token-ttl-minutes: 10
+    admin-username: sentinel-admin
+    admin-password: test-only-admin-secret
+    trusted-upstream-hosts: upstream,localhost,127.0.0.1
+    allow-private-upstreams: false

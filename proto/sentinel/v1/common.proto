@@ -1,0 +1,72 @@
+syntax = "proto3";
+
+package sentinel.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/sentinel-platform/sentinel/tollgate/gen/sentinel/v1;sentinelv1";
+option java_multiple_files = true;
+option java_outer_classname = "CommonProto";
+option java_package = "com.sentinel.proto.v1";
+
+enum EnforcementMode {
+  ENFORCEMENT_MODE_UNSPECIFIED = 0;
+  ENFORCEMENT_MODE_STRICT = 1;
+  ENFORCEMENT_MODE_BOUNDED_5 = 2;
+  ENFORCEMENT_MODE_BOUNDED_20 = 3;
+}
+
+enum TenantStatus {
+  TENANT_STATUS_UNSPECIFIED = 0;
+  TENANT_STATUS_ACTIVE = 1;
+  TENANT_STATUS_SUSPENDED = 2;
+}
+
+message TenantSummary {
+  string tenant_id = 1;
+  string name = 2;
+  TenantStatus status = 3;
+  int64 version = 4;
+  google.protobuf.Timestamp updated_at = 5;
+}
+
+message RouteSpec {
+  string route_id = 1;
+  string tenant_id = 2;
+  string name = 3;
+  string method = 4;
+  string path_pattern = 5;
+  string upstream_url = 6;
+  int32 priority = 7;
+  bool enabled = 8;
+  int64 version = 9;
+  google.protobuf.Timestamp updated_at = 10;
+}
+
+message PolicySpec {
+  string policy_id = 1;
+  string tenant_id = 2;
+  string route_id = 3;
+  string name = 4;
+  double requests_per_second = 5;
+  int64 burst_capacity = 6;
+  int64 quota_limit = 7;
+  int64 quota_window_seconds = 8;
+  EnforcementMode enforcement_mode = 9;
+  int64 request_cost = 10;
+  int32 priority = 11;
+  bool enabled = 12;
+  int64 version = 13;
+  google.protobuf.Timestamp effective_from = 14;
+  google.protobuf.Timestamp updated_at = 15;
+}
+
+message RevocationEntry {
+  string revocation_id = 1;
+  string tenant_id = 2;
+  string client_id = 3;
+  string token_jti = 4;
+  google.protobuf.Timestamp revoked_at = 5;
+  google.protobuf.Timestamp expires_at = 6;
+  string reason = 7;
+}

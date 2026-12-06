@@ -1,0 +1,63 @@
+groups:
+  - name: sentinel-sli-slo
+    rules:
+      - alert: SentinelGatewayHigh5xxRate
+        expr: |
+          (sum(rate(sentinel_gateway_requests_total{status=~"5.."}[5m])) or vector(0))
+          / clamp_min(sum(rate(sentinel_gateway_requests_total[5m])), 1e-6) > 0.01
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Tollgate gateway 5xx error ratio exceeded 1% SLO budget"
+          description: "Investigate upstream health, usage spool critical failures, or stale policy sync."
+
+      - alert: SentinelGatewayEnforcementLatencyHighP99
+        expr: |
+          histogram_quantile(0.99, sum by (le) (rate(sentinel_gateway_enforcement_duration_seconds_bucket[5m]))) > 0.005
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Tollgate in-process enforcement p99 exceeded 5ms"
+
+      - alert: SentinelPolicyCacheStale
+        expr: sentinel_gateway_policy_staleness_seconds > 120 or sentinel_gateway_policy_synced == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Tollgate policy cache unsynced or stale beyond 120s"
+          description: "Instance {{ $labels.instance }} is isolated from Arbiter StreamPolicies."
+
+      - alert: SentinelUsageSpoolNearFull
+        expr: sentinel_gateway_spool_utilization_ratio > 0.85
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Tollgate durable usage spool > 85% full on {{ $labels.instance }}"
+
+      - alert: SentinelGossipPeerDegraded
+        expr: sentinel_gateway_gossip_alive_peers < 2
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Tollgate SWIM mesh sees fewer than 2 alive peers from {{ $labels.instance }}"
+
+      - alert: SentinelArbiterOutboxBacklog
+        expr: sentinel_arbiter_outbox_pending > 100
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Arbiter transactional outbox backlog exceeds 100 pending events"
+
+      - alert: SentinelArbiterUsageQuarantineSpike
+        expr: rate(sentinel_arbiter_usage_events_quarantined_total[5m]) > 0.1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Arbiter usage ingestion quarantining malformed/invalid events"

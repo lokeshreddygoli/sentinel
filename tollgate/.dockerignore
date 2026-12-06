@@ -1,0 +1,9 @@
+bin/
+data/
+*.exe
+*.test
+*.out
+*.log
+*.pem
+*.key
+*.crt

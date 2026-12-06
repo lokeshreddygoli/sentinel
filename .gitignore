@@ -1,0 +1,58 @@
+# Build outputs
+**/target/
+**/build/
+**/dist/
+**/bin/
+**/.gradle/
+**/out/
+
+# Go
+**/vendor/
+**/*.exe
+**/*.test
+**/*.out
+coverage.out
+coverage.html
+
+# Proto / buf cache
+**/.buf/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local env and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+
+# Terraform
+**/.terraform/
+**/*.tfstate
+**/*.tfstate.*
+**/terraform.tfvars
+
+# Logs and temp
+*.log
+tmp/
+temp/
+data/
+.sentinel-releases/
+.sentinel-last-deploy
+
+# Generated local certificates
+infra/certificates/generated/
+*.crt
+*.csr
+*.srl

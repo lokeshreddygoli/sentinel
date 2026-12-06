@@ -1,0 +1,223 @@
+name: Sentinel CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  layout-and-proto:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: bufbuild/buf-setup-action@v1
+      - name: Ensure & verify executable permissions on wrappers & Linux scripts
+        run: |
+          chmod +x arbiter/gradlew scripts/*.sh tests/chaos/*.sh
+          test -x arbiter/gradlew
+          for f in scripts/*.sh tests/chaos/*.sh; do test -x "$f"; done
+      - name: Verify repository layout and forbidden-tech guardrails
+        run: ./scripts/verify-layout.sh
+      - name: Lint and check breaking protobuf contracts
+        working-directory: proto
+        run: |
+          buf lint
+          if git rev-parse --verify origin/main >/dev/null 2>&1; then
+            buf breaking --against '../.git#branch=origin/main,subdir=proto'
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            buf breaking --against '../.git#ref=HEAD~1,subdir=proto'
+          fi
+
+  arbiter:
+    runs-on: ubuntu-latest
+    needs: layout-and-proto
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+          cache-dependency-path: |
+            arbiter/build.gradle.kts
+            arbiter/**/build.gradle.kts
+            arbiter/gradle/libs.versions.toml
+      - name: Ensure Gradle wrapper is executable in this independent job
+        run: chmod +x arbiter/gradlew && test -x arbiter/gradlew
+      - name: Spotless check, unit tests, and PostgreSQL Testcontainers integration suite
+        working-directory: arbiter
+        run: ./gradlew spotlessCheck test integrationTest --no-daemon
+
+  tollgate:
+    runs-on: ubuntu-latest
+    needs: layout-and-proto
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tollgate/tokenbucket/go.mod
+          cache-dependency-path: tollgate/**/go.sum
+      - name: Check formatting, vet, race detector, and tests across all modules
+        working-directory: tollgate
+        run: |
+          unformatted=$(gofmt -l ./tokenbucket ./sidecar ./gateway ./gossip ./testserver)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:" && echo "$unformatted" && exit 1
+          fi
+          go vet ./tokenbucket/... ./sidecar/... ./gateway/... ./gossip/... ./testserver/... ./gen/...
+          go test -race -count=1 ./tokenbucket/... ./sidecar/... ./gateway/... ./gossip/... ./testserver/... ./gen/...
+
+  security-scans:
+    runs-on: ubuntu-latest
+    needs: layout-and-proto
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Ensure scripts are executable in this independent job
+        run: chmod +x scripts/*.sh tests/chaos/*.sh
+      - name: Validate Compose dev and mTLS hardened configurations
+        env:
+          SENTINEL_METRICS_PASSWORD: ci-metrics-strong-pass-1234
+        run: |
+          docker compose -f infra/docker-compose/docker-compose.yml config >/dev/null
+          docker compose -f infra/docker-compose/docker-compose.yml -f infra/docker-compose/docker-compose.mtls.yml config --no-interpolate >/dev/null
+      - name: Test OpenSSL mTLS PKI strict ownership/permissions and CA isolation
+        env:
+          SENTINEL_METRICS_PASSWORD: ci-metrics-strong-pass-1234
+        run: |
+          if ! command -v setfacl >/dev/null 2>&1; then
+            if ./scripts/generate-certs.sh /tmp/ci-certs-neg all 2>/dev/null; then
+              echo "ERROR: Expected non-root cert generation to fail without setfacl" >&2
+              rm -rf /tmp/ci-certs-neg
+              exit 1
+            fi
+            rm -rf /tmp/ci-certs-neg
+          fi
+          sudo --preserve-env=SENTINEL_METRICS_PASSWORD ./scripts/generate-certs.sh /tmp/ci-certs all
+          test ! -f /tmp/ci-certs/ca/ca.key
+          test ! -r /tmp/ci-certs/ca-private/ca.key
+          test ! -r /tmp/ci-certs/services/arbiter/tls.key
+          test ! -r /tmp/ci-certs/services/tollgate-1/tls.key
+          test ! -r /tmp/ci-certs/services/prometheus/tls.key
+          test ! -r /tmp/ci-certs/services/prometheus/metrics.password
+          sudo test -f /tmp/ci-certs/ca-private/ca.key
+          sudo test -f /tmp/ci-certs/services/arbiter/tls.crt
+          sudo test -f /tmp/ci-certs/services/arbiter/tls.key
+          sudo test -f /tmp/ci-certs/services/tollgate-1/tls.key
+          sudo test -f /tmp/ci-certs/services/prometheus/tls.key
+          sudo test -f /tmp/ci-certs/services/prometheus/metrics.password
+          sudo bash -c 'm=$(stat -c "%a" /tmp/ci-certs/services/tollgate-1/tls.key); test "$m" = "440" || test "$m" = "400"'
+          sudo bash -c 'test "$(stat -c "%u:%g" /tmp/ci-certs/services/tollgate-1/tls.key)" = "10001:10001"'
+          sudo bash -c 'test "$(stat -c "%u:%g" /tmp/ci-certs/services/prometheus/tls.key)" = "65534:65534"'
+          sudo bash -c 'test "$(stat -c "%u:%g" /tmp/ci-certs/services/prometheus/metrics.password)" = "65534:65534"'
+          sudo rm -rf /tmp/ci-certs
+      - name: Secret scan (gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Filesystem vulnerability, dependency & misconfiguration scan (Trivy)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+
+  compose-e2e:
+    runs-on: ubuntu-latest
+    needs: [arbiter, tollgate, security-scans]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure deployment & test scripts are executable in this independent job
+        run: chmod +x scripts/*.sh tests/chaos/*.sh && test -x scripts/deploy.sh && test -x scripts/rollback.sh && test -x scripts/verify-vertical-slice.sh
+      - name: Staged dev deployments, sidecar transitions, immutable-tag conflict, auto-rollback & manual rollback
+        run: |
+          # 1. Initial release ci-v1 (sidecar disabled)
+          SENTINEL_IMAGE_TAG="ci-v1" ENABLE_SIDECAR="false" ./scripts/deploy.sh
+          test -z "$(docker ps -aq --filter 'name=^/sentinel-tollgate-sidecar$')"
+          ./scripts/verify-vertical-slice.sh
+
+          # 2. Forward release ci-v2 enabling optional sidecar
+          SENTINEL_IMAGE_TAG="ci-v2" ENABLE_SIDECAR="true" ./scripts/deploy.sh
+          test -n "$(docker ps -q --filter 'name=^/sentinel-tollgate-sidecar$')"
+          curl -sf http://localhost:8092/readyz >/dev/null
+
+          # 3. Forward release ci-v3 disabling sidecar must remove older sidecar
+          SENTINEL_IMAGE_TAG="ci-v3" ENABLE_SIDECAR="false" ./scripts/deploy.sh
+          test -z "$(docker ps -aq --filter 'name=^/sentinel-tollgate-sidecar$')"
+          ./scripts/verify-vertical-slice.sh
+
+          # 4. Actual immutable-tag conflict must fail without mutating existing tag or current.env
+          CONFLICT_ID=$(docker image inspect --format '{{.Id}}' sentinel-upstream:ci-v1)
+          docker tag sentinel-upstream:ci-v1 sentinel-arbiter:ci-conflict
+          if SENTINEL_IMAGE_TAG="ci-conflict" ./scripts/deploy.sh; then
+            echo "ERROR: Expected immutable-tag conflict to fail deploy.sh" >&2
+            exit 1
+          fi
+          test "$(docker image inspect --format '{{.Id}}' sentinel-arbiter:ci-conflict)" = "$CONFLICT_ID"
+          grep -q '^SENTINEL_IMAGE_TAG=ci-v3$' .sentinel-releases/current.env
+          docker image rm -f sentinel-arbiter:ci-conflict
+
+          # 5. Partial rollout failure on tollgate-3 must automatically roll back to ci-v3
+          cat > /tmp/ci-partial-fail.yml <<'EOF'
+          services:
+            tollgate-3:
+              environment:
+                SENTINEL_ENV: prod
+                ALLOW_INSECURE_DEV_AUTH: "false"
+              restart: "no"
+          EOF
+          if SENTINEL_IMAGE_TAG="ci-fail" OVERRIDE_FILE="/tmp/ci-partial-fail.yml" ./scripts/deploy.sh; then
+            echo "ERROR: Expected partial rollout failure to exit non-zero" >&2
+            exit 1
+          fi
+          rm -f /tmp/ci-partial-fail.yml
+          grep -q '^SENTINEL_IMAGE_TAG=ci-v3$' .sentinel-releases/current.env
+          EXPECTED_GW=$(grep -E '^TOLLGATE_GATEWAY_IMAGE_ID=' .sentinel-releases/releases/ci-v3.env | cut -d= -f2-)
+          for gw in sentinel-tollgate-1 sentinel-tollgate-2 sentinel-tollgate-3; do
+            test "$(docker inspect --format '{{.Image}}' "$gw")" = "$EXPECTED_GW"
+          done
+          ./scripts/verify-vertical-slice.sh
+
+          # 6. Manual rollback: ci-v3 -> ci-v2 (restores sidecar) -> ci-v1 (removes sidecar)
+          ./scripts/rollback.sh
+          grep -q '^SENTINEL_IMAGE_TAG=ci-v2$' .sentinel-releases/current.env
+          test -n "$(docker ps -q --filter 'name=^/sentinel-tollgate-sidecar$')"
+          ROLLBACK_TAG="ci-v1" ./scripts/rollback.sh
+          grep -q '^SENTINEL_IMAGE_TAG=ci-v1$' .sentinel-releases/current.env
+          test -z "$(docker ps -aq --filter 'name=^/sentinel-tollgate-sidecar$')"
+          ./scripts/verify-vertical-slice.sh
+          docker compose -f infra/docker-compose/docker-compose.yml --profile sidecar down -v
+
+      - name: Hardened mTLS deployment, sidecar, vertical slice & Prometheus mTLS scraping
+        env:
+          POSTGRES_PASSWORD: ci-postgres-strong-pass-1234
+          SENTINEL_ADMIN_PASSWORD: ci-admin-strong-pass-1234
+          SENTINEL_METRICS_PASSWORD: ci-metrics-strong-pass-1234
+          GOSSIP_SECRET_KEY: Q2lIYXJkZW5lZEdvc3NpcFNlY3JldEtleTMyQnl0ZXM=
+        run: |
+          sudo --preserve-env=SENTINEL_METRICS_PASSWORD ./scripts/generate-certs.sh infra/certificates/generated all
+          SENTINEL_IMAGE_TAG="ci-mtls-v1" OVERRIDE_FILE="infra/docker-compose/docker-compose.mtls.yml" ENABLE_SIDECAR="true" ./scripts/deploy.sh
+          ARBITER_URL="https://localhost:8080" GATEWAY_URL="https://localhost:8081" OVERRIDE_FILE="infra/docker-compose/docker-compose.mtls.yml" ./scripts/verify-vertical-slice.sh
+          deadline=$((SECONDS + 60))
+          while true; do
+            targets=$(curl -sf http://127.0.0.1:9095/api/v1/targets || true)
+            if python3 -c "import json,sys; d=json.loads(sys.argv[1]); act=d['data']['activeTargets']; jobs={t['labels']['job']:t['health'] for t in act}; sys.exit(0 if jobs.get('sentinel-arbiter')=='up' and sum(1 for t in act if t['labels']['job']=='sentinel-tollgate' and t['health']=='up')==3 and jobs.get('sentinel-sidecar')=='up' else 1)" "$targets"; then
+              echo "Prometheus mTLS targets verified UP"
+              break
+            fi
+            if (( SECONDS >= deadline )); then
+              echo "ERROR: Prometheus mTLS targets failed to report UP: $targets" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+          docker compose -f infra/docker-compose/docker-compose.yml -f infra/docker-compose/docker-compose.mtls.yml --profile sidecar down -v
+          sudo rm -rf infra/certificates/generated .sentinel-releases

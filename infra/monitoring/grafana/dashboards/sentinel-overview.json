@@ -1,0 +1,74 @@
+{
+  "title": "Sentinel Control & Data Plane Overview",
+  "uid": "sentinel-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Gateway Decision Rate (Allow vs 429 Deny vs 5xx)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "expr": "sum by (decision, status) (rate(sentinel_gateway_requests_total[1m]))",
+          "legendFormat": "{{decision}} ({{status}})"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Tollgate In-Process Enforcement Latency (p50 / p95 / p99)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(sentinel_gateway_enforcement_duration_seconds_bucket[1m])))",
+          "legendFormat": "p50"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(sentinel_gateway_enforcement_duration_seconds_bucket[1m])))",
+          "legendFormat": "p95"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(sentinel_gateway_enforcement_duration_seconds_bucket[1m])))",
+          "legendFormat": "p99"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "SWIM Mesh Alive Peers & Active Buckets",
+      "type": "timeseries",
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 8 },
+      "targets": [
+        { "expr": "sentinel_gateway_gossip_alive_peers", "legendFormat": "peers {{instance}}" },
+        { "expr": "sentinel_gateway_active_buckets", "legendFormat": "buckets {{instance}}" }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Policy Staleness (s) & Spool Utilization Ratio",
+      "type": "timeseries",
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 8 },
+      "targets": [
+        { "expr": "sentinel_gateway_policy_staleness_seconds", "legendFormat": "staleness(s) {{instance}}" },
+        { "expr": "sentinel_gateway_spool_utilization_ratio", "legendFormat": "spool_ratio {{instance}}" }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Arbiter Outbox Backlog & Usage Events",
+      "type": "timeseries",
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 8 },
+      "targets": [
+        { "expr": "sentinel_arbiter_outbox_pending", "legendFormat": "outbox_pending" },
+        { "expr": "rate(sentinel_arbiter_usage_events_accepted_total[1m])", "legendFormat": "usage_accepted/s" },
+        { "expr": "rate(sentinel_arbiter_usage_events_quarantined_total[1m])", "legendFormat": "usage_quarantined/s" },
+        { "expr": "rate(sentinel_arbiter_lease_allocation_failures_total[1m])", "legendFormat": "lease_failures/s" }
+      ]
+    }
+  ]
+}

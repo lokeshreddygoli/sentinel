@@ -1,0 +1,122 @@
+syntax = "proto3";
+
+package sentinel.v1;
+
+import "google/protobuf/timestamp.proto";
+import "sentinel/v1/common.proto";
+
+option go_package = "github.com/sentinel-platform/sentinel/tollgate/gen/sentinel/v1;sentinelv1";
+option java_multiple_files = true;
+option java_outer_classname = "LeaseProto";
+option java_package = "com.sentinel.proto.v1";
+
+service LeaseService {
+  rpc RegisterGateway(RegisterGatewayRequest) returns (RegisterGatewayResponse);
+  rpc AcquireLease(AcquireLeaseRequest) returns (AcquireLeaseResponse);
+  rpc RenewLease(RenewLeaseRequest) returns (RenewLeaseResponse);
+  rpc ReleaseLease(ReleaseLeaseRequest) returns (ReleaseLeaseResponse);
+}
+
+enum LeaseStatus {
+  LEASE_STATUS_UNSPECIFIED = 0;
+  LEASE_STATUS_ACTIVE = 1;
+  LEASE_STATUS_RELEASED = 2;
+  LEASE_STATUS_EXPIRED_UNCERTAIN = 3;
+  LEASE_STATUS_FENCED = 4;
+}
+
+message QuotaLease {
+  string lease_id = 1;
+  string tenant_id = 2;
+  string route_id = 3;
+  string policy_id = 4;
+  int64 policy_version = 5;
+  string gateway_id = 6;
+  int64 node_epoch = 7;
+  int64 fencing_token = 8;
+  int64 allocated_amount = 9;
+  int64 standby_allowance = 10;
+  EnforcementMode enforcement_mode = 11;
+  google.protobuf.Timestamp window_start = 12;
+  google.protobuf.Timestamp window_end = 13;
+  google.protobuf.Timestamp issued_at = 14;
+  google.protobuf.Timestamp expires_at = 15;
+  LeaseStatus status = 16;
+}
+
+message RegisterGatewayRequest {
+  string gateway_id = 1;
+  int64 node_epoch = 2;
+  string advertise_addr = 3;
+  string peer_rpc_addr = 4;
+  string version = 5;
+}
+
+message RegisterGatewayResponse {
+  bool registered = 1;
+  int64 fenced_prior_leases = 2;
+  google.protobuf.Timestamp server_time = 3;
+}
+
+message AcquireLeaseRequest {
+  string gateway_id = 1;
+  int64 node_epoch = 2;
+  string tenant_id = 3;
+  string route_id = 4;
+  string policy_id = 5;
+  int64 policy_version = 6;
+  int64 requested_amount = 7;
+  string idempotency_key = 8;
+}
+
+message AcquireLeaseResponse {
+  bool granted = 1;
+  bool exhausted = 2;
+  QuotaLease lease = 3;
+  int64 window_remaining_pool = 4;
+  int64 retry_after_ms = 5;
+  string rejection_reason = 6;
+  int64 current_policy_version = 7;
+}
+
+message RenewLeaseRequest {
+  string lease_id = 1;
+  string gateway_id = 2;
+  int64 node_epoch = 3;
+  int64 fencing_token = 4;
+  int64 consumed_so_far = 5;
+  int64 additional_requested = 6;
+  string idempotency_key = 7;
+  int64 standby_consumed = 8;
+  int64 uncertain_loaned = 9;
+  int64 regular_consumed = 10;
+}
+
+message RenewLeaseResponse {
+  bool renewed = 1;
+  bool exhausted = 2;
+  bool fenced = 3;
+  QuotaLease lease = 4;
+  int64 retry_after_ms = 5;
+  string rejection_reason = 6;
+  int64 current_policy_version = 7;
+}
+
+message ReleaseLeaseRequest {
+  string lease_id = 1;
+  string gateway_id = 2;
+  int64 node_epoch = 3;
+  int64 fencing_token = 4;
+  int64 final_consumed = 5;
+  string idempotency_key = 6;
+  int64 regular_consumed = 7;
+  int64 standby_consumed = 8;
+  int64 uncertain_loaned = 9;
+}
+
+message ReleaseLeaseResponse {
+  bool released = 1;
+  int64 returned_amount = 2;
+  int64 settled_consumed = 3;
+  string rejection_reason = 4;
+}

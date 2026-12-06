@@ -1,0 +1,84 @@
+syntax = "proto3";
+
+package sentinel.v1;
+
+import "google/protobuf/timestamp.proto";
+import "sentinel/v1/common.proto";
+
+option go_package = "github.com/sentinel-platform/sentinel/tollgate/gen/sentinel/v1;sentinelv1";
+option java_multiple_files = true;
+option java_outer_classname = "PolicyProto";
+option java_package = "com.sentinel.proto.v1";
+
+service PolicyDistributionService {
+  rpc GetPolicySnapshot(GetPolicySnapshotRequest) returns (GetPolicySnapshotResponse);
+  rpc StreamPolicies(StreamPoliciesRequest) returns (stream StreamPoliciesResponse);
+  rpc AckPolicyEvent(AckPolicyEventRequest) returns (AckPolicyEventResponse);
+}
+
+message GetPolicySnapshotRequest {
+  string gateway_id = 1;
+  int64 node_epoch = 2;
+}
+
+message PolicySnapshot {
+  int64 snapshot_sequence = 1;
+  google.protobuf.Timestamp generated_at = 2;
+  repeated TenantSummary tenants = 3;
+  repeated RouteSpec routes = 4;
+  repeated PolicySpec policies = 5;
+  repeated RevocationEntry revocations = 6;
+}
+
+message GetPolicySnapshotResponse {
+  PolicySnapshot snapshot = 1;
+}
+
+message StreamPoliciesRequest {
+  string gateway_id = 1;
+  int64 node_epoch = 2;
+  int64 last_applied_sequence = 3;
+}
+
+message TenantDelta {
+  TenantSummary tenant = 1;
+  bool deleted = 2;
+}
+
+message RouteDelta {
+  RouteSpec route = 1;
+  bool deleted = 2;
+}
+
+message PolicyDelta {
+  PolicySpec policy = 1;
+  bool deleted = 2;
+}
+
+message StreamHeartbeat {
+  google.protobuf.Timestamp server_time = 1;
+}
+
+message StreamPoliciesResponse {
+  int64 sequence = 1;
+  google.protobuf.Timestamp emitted_at = 2;
+  oneof payload {
+    PolicySnapshot full_snapshot = 3;
+    TenantDelta tenant_delta = 4;
+    RouteDelta route_delta = 5;
+    PolicyDelta policy_delta = 6;
+    RevocationEntry revocation = 7;
+    StreamHeartbeat heartbeat = 8;
+  }
+}
+
+message AckPolicyEventRequest {
+  string gateway_id = 1;
+  int64 node_epoch = 2;
+  int64 applied_sequence = 3;
+  google.protobuf.Timestamp applied_at = 4;
+}
+
+message AckPolicyEventResponse {
+  bool recorded = 1;
+}

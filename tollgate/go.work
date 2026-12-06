@@ -1,0 +1,10 @@
+go 1.26
+
+use (
+	./gateway
+	./gen
+	./gossip
+	./sidecar
+	./testserver
+	./tokenbucket
+)

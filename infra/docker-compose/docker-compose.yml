@@ -1,0 +1,240 @@
+x-tollgate-common: &tollgate-common
+  image: ${TOLLGATE_GATEWAY_IMAGE:-sentinel-tollgate-gateway:${SENTINEL_IMAGE_TAG:-dev-local}}
+  build:
+    context: ../../tollgate
+    dockerfile: Dockerfile
+    target: gateway
+  depends_on:
+    arbiter:
+      condition: service_healthy
+    upstream:
+      condition: service_healthy
+  environment: &tollgate-env
+    GATEWAY_ADDR: ":8081"
+    METRICS_ADDR: ":9100"
+    ARBITER_GRPC_ADDR: arbiter:9090
+    ARBITER_JWKS_URL: http://arbiter:8080/oauth2/jwks
+    JWT_ISSUER: ${SENTINEL_ISSUER_URI:-https://arbiter.sentinel.local}
+    LEASE_CHUNK_SIZE: "50"
+    POLICY_MAX_STALENESS: "5m"
+    TRUSTED_UPSTREAM_HOSTS: ${SENTINEL_TRUSTED_UPSTREAMS:-upstream,localhost,127.0.0.1}
+    SENTINEL_ENV: ${SENTINEL_ENV:-dev}
+    GRPC_TLS_ENABLED: "false"
+    ALLOW_INSECURE_DEV_AUTH: "true"
+    ARBITER_GRPC_SHARED_SECRET: ${ARBITER_GRPC_SHARED_SECRET:-dev-grpc-shared-secret}
+    GOSSIP_BIND_ADDR: "0.0.0.0"
+    GOSSIP_BIND_PORT: "7946"
+    GOSSIP_ADVERTISE_PORT: "7946"
+    GOSSIP_SECRET_KEY: ${GOSSIP_SECRET_KEY:-c2VudGluZWwtZGV2LWdvc3NpcC1rZXktMzItYnl0ZXM=}
+    PEER_RPC_LISTEN_ADDR: ":9092"
+    PEER_LOAN_TTL: "10s"
+    PEER_LOAN_GRACE: "2s"
+    PEER_BORROW_CHUNK: "10"
+  healthcheck:
+    test: ["CMD", "/usr/local/bin/tollgate-gateway", "-healthcheck"]
+    interval: 5s
+    timeout: 3s
+    start_period: 8s
+    retries: 10
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: sentinel-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-sentinel}
+      POSTGRES_USER: ${POSTGRES_USER:-sentinel}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentinel-dev-password}
+    ports:
+      - "5432:5432"
+    volumes:
+      - sentinel_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-sentinel} -d $${POSTGRES_DB:-sentinel}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  arbiter:
+    image: ${ARBITER_IMAGE:-sentinel-arbiter:${SENTINEL_IMAGE_TAG:-dev-local}}
+    build:
+      context: ../..
+      dockerfile: arbiter/Dockerfile
+    container_name: sentinel-arbiter
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SPRING_PROFILES_ACTIVE: ${SPRING_PROFILES_ACTIVE:-dev}
+      SERVER_PORT: "8080"
+      POSTGRES_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-sentinel}
+      POSTGRES_USER: ${POSTGRES_USER:-sentinel}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentinel-dev-password}
+      SENTINEL_GRPC_PORT: "9090"
+      SENTINEL_GRPC_TLS_ENABLED: "false"
+      SENTINEL_GRPC_ALLOW_INSECURE_DEV_AUTH: "true"
+      SENTINEL_GRPC_SHARED_SECRET: ${ARBITER_GRPC_SHARED_SECRET:-dev-grpc-shared-secret}
+      SENTINEL_ISSUER_URI: ${SENTINEL_ISSUER_URI:-https://arbiter.sentinel.local}
+      SENTINEL_ADMIN_USERNAME: ${SENTINEL_ADMIN_USERNAME:-sentinel-admin}
+      SENTINEL_ADMIN_PASSWORD: ${SENTINEL_ADMIN_PASSWORD:-dev-only-admin-secret}
+      SENTINEL_TRUSTED_UPSTREAMS: ${SENTINEL_TRUSTED_UPSTREAMS:-upstream,localhost,127.0.0.1}
+    ports:
+      - "8080:8080"
+      - "9090:9090"
+    volumes:
+      - sentinel_arbiter_archives:/app/data/archives
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/actuator/health || exit 1"]
+      interval: 10s
+      timeout: 3s
+      start_period: 25s
+      retries: 10
+    restart: unless-stopped
+
+  upstream:
+    image: ${UPSTREAM_IMAGE:-sentinel-upstream:${SENTINEL_IMAGE_TAG:-dev-local}}
+    build:
+      context: ../../tollgate
+      dockerfile: Dockerfile
+      target: testserver
+    container_name: sentinel-upstream
+    environment:
+      UPSTREAM_ADDR: ":8085"
+    ports:
+      - "8085:8085"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8085/healthz || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+    restart: unless-stopped
+
+  tollgate-1:
+    <<: *tollgate-common
+    container_name: sentinel-tollgate-1
+    environment:
+      <<: *tollgate-env
+      GATEWAY_ID: tollgate-1
+      GOSSIP_ADVERTISE_ADDR: tollgate-1
+      PEER_RPC_ADVERTISE_ADDR: tollgate-1:9092
+      USAGE_SPOOL_DIR: /app/data/spool
+    ports:
+      - "8081:8081"
+      - "9101:9100"
+    volumes:
+      - sentinel_tollgate_1_spool:/app/data/spool
+
+  tollgate-2:
+    <<: *tollgate-common
+    container_name: sentinel-tollgate-2
+    environment:
+      <<: *tollgate-env
+      GATEWAY_ID: tollgate-2
+      GOSSIP_ADVERTISE_ADDR: tollgate-2
+      GOSSIP_SEEDS: tollgate-1:7946
+      PEER_RPC_ADVERTISE_ADDR: tollgate-2:9092
+      USAGE_SPOOL_DIR: /app/data/spool
+    ports:
+      - "8082:8081"
+      - "9102:9100"
+    volumes:
+      - sentinel_tollgate_2_spool:/app/data/spool
+
+  tollgate-3:
+    <<: *tollgate-common
+    container_name: sentinel-tollgate-3
+    environment:
+      <<: *tollgate-env
+      GATEWAY_ID: tollgate-3
+      GOSSIP_ADVERTISE_ADDR: tollgate-3
+      GOSSIP_SEEDS: tollgate-1:7946,tollgate-2:7946
+      PEER_RPC_ADVERTISE_ADDR: tollgate-3:9092
+      USAGE_SPOOL_DIR: /app/data/spool
+    ports:
+      - "8083:8081"
+      - "9103:9100"
+    volumes:
+      - sentinel_tollgate_3_spool:/app/data/spool
+
+  tollgate-sidecar:
+    profiles: ["sidecar"]
+    image: ${TOLLGATE_SIDECAR_IMAGE:-sentinel-tollgate-sidecar:${SENTINEL_IMAGE_TAG:-dev-local}}
+    build:
+      context: ../../tollgate
+      dockerfile: Dockerfile
+      target: sidecar
+    container_name: sentinel-tollgate-sidecar
+    depends_on:
+      arbiter:
+        condition: service_healthy
+    environment:
+      SIDECAR_ADDR: ":8082"
+      GATEWAY_ID: tollgate-sidecar
+      ARBITER_GRPC_ADDR: arbiter:9090
+      ARBITER_JWKS_URL: http://arbiter:8080/oauth2/jwks
+      JWT_ISSUER: ${SENTINEL_ISSUER_URI:-https://arbiter.sentinel.local}
+      USAGE_SPOOL_DIR: /app/data/spool
+      LEASE_CHUNK_SIZE: "50"
+      PREWARM_LEASES: "false"
+      SENTINEL_ENV: ${SENTINEL_ENV:-dev}
+      GRPC_TLS_ENABLED: "false"
+      ALLOW_INSECURE_DEV_AUTH: "true"
+      ARBITER_GRPC_SHARED_SECRET: ${ARBITER_GRPC_SHARED_SECRET:-dev-grpc-shared-secret}
+    ports:
+      - "8092:8082"
+    volumes:
+      - sentinel_tollgate_sidecar_spool:/app/data/spool
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/tollgate-sidecar", "-healthcheck"]
+      interval: 5s
+      timeout: 3s
+      start_period: 8s
+      retries: 10
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: sentinel-prometheus
+    depends_on:
+      arbiter:
+        condition: service_healthy
+    volumes:
+      - ../monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - sentinel_prom_data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+    ports:
+      - "9095:9090"
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana-oss:11.3.0
+    container_name: sentinel-grafana
+    depends_on:
+      prometheus:
+        condition: service_started
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-sentinel-grafana-dev}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ../monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - sentinel_grafana_data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    restart: unless-stopped
+
+volumes:
+  sentinel_pg_data:
+  sentinel_arbiter_archives:
+  sentinel_tollgate_1_spool:
+  sentinel_tollgate_2_spool:
+  sentinel_tollgate_3_spool:
+  sentinel_tollgate_sidecar_spool:
+  sentinel_prom_data:
+  sentinel_grafana_data:

@@ -1,0 +1,80 @@
+syntax = "proto3";
+
+package sentinel.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/sentinel-platform/sentinel/tollgate/gen/sentinel/v1;sentinelv1";
+option java_multiple_files = true;
+option java_outer_classname = "PeerProto";
+option java_package = "com.sentinel.proto.v1";
+
+service PeerLoanService {
+  rpc RequestLoan(RequestLoanRequest) returns (RequestLoanResponse);
+  rpc AckLoanGrant(AckLoanGrantRequest) returns (AckLoanGrantResponse);
+  rpc ReturnLoan(ReturnLoanRequest) returns (ReturnLoanResponse);
+}
+
+message LoanGrant {
+  string loan_id = 1;
+  string lender_node_id = 2;
+  int64 lender_epoch = 3;
+  string borrower_node_id = 4;
+  int64 borrower_epoch = 5;
+  string source_lease_id = 6;
+  string tenant_id = 7;
+  string route_id = 8;
+  string policy_id = 9;
+  int64 policy_version = 10;
+  google.protobuf.Timestamp window_start = 11;
+  google.protobuf.Timestamp window_end = 12;
+  int64 granted_amount = 13;
+  google.protobuf.Timestamp expires_at = 14;
+}
+
+message RequestLoanRequest {
+  string borrower_node_id = 1;
+  int64 borrower_epoch = 2;
+  string tenant_id = 3;
+  string route_id = 4;
+  string policy_id = 5;
+  int64 policy_version = 6;
+  google.protobuf.Timestamp window_start = 7;
+  google.protobuf.Timestamp window_end = 8;
+  int64 requested_amount = 9;
+  string idempotency_key = 10;
+  string loan_id = 11;
+}
+
+message RequestLoanResponse {
+  bool granted = 1;
+  LoanGrant loan = 2;
+  string rejection_reason = 3;
+}
+
+message AckLoanGrantRequest {
+  string loan_id = 1;
+  string borrower_node_id = 2;
+  int64 borrower_epoch = 3;
+}
+
+message AckLoanGrantResponse {
+  bool acknowledged = 1;
+}
+
+message ReturnLoanRequest {
+  string loan_id = 1;
+  string borrower_node_id = 2;
+  int64 borrower_epoch = 3;
+  int64 consumed_amount = 4;
+  int64 unused_amount = 5;
+  string idempotency_key = 6;
+}
+
+message ReturnLoanResponse {
+  bool reconciled = 1;
+  int64 returned_amount = 2;
+  string rejection_reason = 3;
+  bool duplicate = 4;
+  string loan_state = 5;
+}

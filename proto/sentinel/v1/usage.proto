@@ -1,0 +1,50 @@
+syntax = "proto3";
+
+package sentinel.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/sentinel-platform/sentinel/tollgate/gen/sentinel/v1;sentinelv1";
+option java_multiple_files = true;
+option java_outer_classname = "UsageProto";
+option java_package = "com.sentinel.proto.v1";
+
+service UsageIngestionService {
+  rpc ReportUsageBatch(ReportUsageBatchRequest) returns (ReportUsageBatchResponse);
+}
+
+message UsageEvent {
+  string event_id = 1;
+  string gateway_id = 2;
+  int64 node_epoch = 3;
+  int64 sequence_no = 4;
+  string tenant_id = 5;
+  string route_id = 6;
+  string policy_id = 7;
+  string lease_id = 8;
+  int64 cost = 9;
+  bool allowed = 10;
+  int32 status_code = 11;
+  bool critical = 12;
+  int64 latency_micros = 13;
+  google.protobuf.Timestamp occurred_at = 14;
+  string trace_id = 15;
+  string request_id = 16;
+}
+
+message ReportUsageBatchRequest {
+  string gateway_id = 1;
+  int64 node_epoch = 2;
+  repeated UsageEvent events = 3;
+}
+
+message ReportUsageBatchResponse {
+  int32 accepted_count = 1;
+  int32 deduplicated_count = 2;
+  int32 quarantined_count = 3;
+  int64 highest_acked_sequence = 4;
+  repeated string rejected_event_ids = 5;
+  repeated string acked_event_ids = 6;
+  repeated string quarantined_event_ids = 7;
+  repeated string retryable_event_ids = 8;
+}

@@ -1,0 +1,155 @@
+# Production-hardened mutual TLS & TLS override for Sentinel Compose stack.
+# Prerequisites:
+#   1. Export non-default POSTGRES_PASSWORD, SENTINEL_ADMIN_PASSWORD, SENTINEL_METRICS_PASSWORD, GOSSIP_SECRET_KEY
+#   2. ./scripts/generate-certs.sh infra/certificates/generated all
+# Usage:
+#   docker compose -f infra/docker-compose/docker-compose.yml -f infra/docker-compose/docker-compose.mtls.yml up -d
+services:
+  postgres:
+    # Do not publish Postgres externally in hardened mode; accessible only inside Compose network.
+    ports: !reset []
+
+  upstream:
+    # Keep internal demo upstream off host ports in hardened mode.
+    ports: !reset []
+
+  arbiter:
+    user: "${SENTINEL_UID:-10001}:${SENTINEL_GID:-10001}"
+    environment:
+      SPRING_PROFILES_ACTIVE: default
+      SERVER_SSL_ENABLED: "true"
+      SERVER_SSL_CERTIFICATE: /etc/sentinel/certs/self/tls.crt
+      SERVER_SSL_CERTIFICATE_PRIVATE_KEY: /etc/sentinel/certs/self/tls.key
+      SENTINEL_METRICS_USERNAME: ${SENTINEL_METRICS_USERNAME:-prometheus-scraper}
+      SENTINEL_METRICS_PASSWORD: ${SENTINEL_METRICS_PASSWORD:?SENTINEL_METRICS_PASSWORD must be set in hardened mTLS mode}
+      SENTINEL_GRPC_TLS_ENABLED: "true"
+      SENTINEL_GRPC_ALLOW_INSECURE_DEV_AUTH: "false"
+      SENTINEL_GRPC_SHARED_SECRET: ""
+      SENTINEL_GRPC_CERT_CHAIN: /etc/sentinel/certs/self/tls.crt
+      SENTINEL_GRPC_PRIVATE_KEY: /etc/sentinel/certs/self/tls.key
+      SENTINEL_GRPC_TRUST_CA: /etc/sentinel/certs/ca.crt
+    healthcheck:
+      test: ["CMD-SHELL", "printf 'GET /actuator/health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' | openssl s_client -quiet -connect 127.0.0.1:8080 -CAfile /etc/sentinel/certs/ca.crt -verify_return_error 2>/dev/null | grep -q '\"UP\"' || exit 1"]
+      interval: 10s
+      timeout: 3s
+      start_period: 25s
+      retries: 10
+    volumes:
+      - ../certificates/generated/ca/ca.crt:/etc/sentinel/certs/ca.crt:ro
+      - ../certificates/generated/services/arbiter:/etc/sentinel/certs/self:ro
+
+  tollgate-1:
+    user: "${SENTINEL_UID:-10001}:${SENTINEL_GID:-10001}"
+    environment:
+      SENTINEL_ENV: prod
+      ALLOW_INSECURE_DEV_AUTH: "false"
+      ARBITER_GRPC_SHARED_SECRET: ""
+      ARBITER_JWKS_URL: https://arbiter:8080/oauth2/jwks
+      JWKS_TRUST_CA_PATH: /etc/sentinel/certs/ca.crt
+      GRPC_TLS_ENABLED: "true"
+      GRPC_CERT_PATH: /etc/sentinel/certs/self/tls.crt
+      GRPC_KEY_PATH: /etc/sentinel/certs/self/tls.key
+      GRPC_TRUST_CA_PATH: /etc/sentinel/certs/ca.crt
+      HTTP_TLS_CERT_PATH: /etc/sentinel/certs/self/tls.crt
+      HTTP_TLS_KEY_PATH: /etc/sentinel/certs/self/tls.key
+      METRICS_ADDR: "0.0.0.0:9100"
+      METRICS_TLS_ENABLED: "true"
+      METRICS_TLS_CLIENT_CA_PATH: /etc/sentinel/certs/ca.crt
+    ports: !override
+      - "8081:8081"
+      - "127.0.0.1:9101:9100"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/tollgate-gateway", "-healthcheck"]
+    volumes:
+      - ../certificates/generated/ca/ca.crt:/etc/sentinel/certs/ca.crt:ro
+      - ../certificates/generated/services/tollgate-1:/etc/sentinel/certs/self:ro
+
+  tollgate-2:
+    user: "${SENTINEL_UID:-10001}:${SENTINEL_GID:-10001}"
+    environment:
+      SENTINEL_ENV: prod
+      ALLOW_INSECURE_DEV_AUTH: "false"
+      ARBITER_GRPC_SHARED_SECRET: ""
+      ARBITER_JWKS_URL: https://arbiter:8080/oauth2/jwks
+      JWKS_TRUST_CA_PATH: /etc/sentinel/certs/ca.crt
+      GRPC_TLS_ENABLED: "true"
+      GRPC_CERT_PATH: /etc/sentinel/certs/self/tls.crt
+      GRPC_KEY_PATH: /etc/sentinel/certs/self/tls.key
+      GRPC_TRUST_CA_PATH: /etc/sentinel/certs/ca.crt
+      HTTP_TLS_CERT_PATH: /etc/sentinel/certs/self/tls.crt
+      HTTP_TLS_KEY_PATH: /etc/sentinel/certs/self/tls.key
+      METRICS_ADDR: "0.0.0.0:9100"
+      METRICS_TLS_ENABLED: "true"
+      METRICS_TLS_CLIENT_CA_PATH: /etc/sentinel/certs/ca.crt
+    ports: !override
+      - "8082:8081"
+      - "127.0.0.1:9102:9100"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/tollgate-gateway", "-healthcheck"]
+    volumes:
+      - ../certificates/generated/ca/ca.crt:/etc/sentinel/certs/ca.crt:ro
+      - ../certificates/generated/services/tollgate-2:/etc/sentinel/certs/self:ro
+
+  tollgate-3:
+    user: "${SENTINEL_UID:-10001}:${SENTINEL_GID:-10001}"
+    environment:
+      SENTINEL_ENV: prod
+      ALLOW_INSECURE_DEV_AUTH: "false"
+      ARBITER_GRPC_SHARED_SECRET: ""
+      ARBITER_JWKS_URL: https://arbiter:8080/oauth2/jwks
+      JWKS_TRUST_CA_PATH: /etc/sentinel/certs/ca.crt
+      GRPC_TLS_ENABLED: "true"
+      GRPC_CERT_PATH: /etc/sentinel/certs/self/tls.crt
+      GRPC_KEY_PATH: /etc/sentinel/certs/self/tls.key
+      GRPC_TRUST_CA_PATH: /etc/sentinel/certs/ca.crt
+      HTTP_TLS_CERT_PATH: /etc/sentinel/certs/self/tls.crt
+      HTTP_TLS_KEY_PATH: /etc/sentinel/certs/self/tls.key
+      METRICS_ADDR: "0.0.0.0:9100"
+      METRICS_TLS_ENABLED: "true"
+      METRICS_TLS_CLIENT_CA_PATH: /etc/sentinel/certs/ca.crt
+    ports: !override
+      - "8083:8081"
+      - "127.0.0.1:9103:9100"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/tollgate-gateway", "-healthcheck"]
+    volumes:
+      - ../certificates/generated/ca/ca.crt:/etc/sentinel/certs/ca.crt:ro
+      - ../certificates/generated/services/tollgate-3:/etc/sentinel/certs/self:ro
+
+  tollgate-sidecar:
+    user: "${SENTINEL_UID:-10001}:${SENTINEL_GID:-10001}"
+    environment:
+      SENTINEL_ENV: prod
+      ALLOW_INSECURE_DEV_AUTH: "false"
+      ARBITER_GRPC_SHARED_SECRET: ""
+      ARBITER_JWKS_URL: https://arbiter:8080/oauth2/jwks
+      JWKS_TRUST_CA_PATH: /etc/sentinel/certs/ca.crt
+      GRPC_TLS_ENABLED: "true"
+      GRPC_CERT_PATH: /etc/sentinel/certs/self/tls.crt
+      GRPC_KEY_PATH: /etc/sentinel/certs/self/tls.key
+      GRPC_TRUST_CA_PATH: /etc/sentinel/certs/ca.crt
+      HTTP_TLS_CERT_PATH: /etc/sentinel/certs/self/tls.crt
+      HTTP_TLS_KEY_PATH: /etc/sentinel/certs/self/tls.key
+      HTTP_TLS_CLIENT_CA_PATH: /etc/sentinel/certs/ca.crt
+    ports: !override
+      - "127.0.0.1:8092:8082"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/tollgate-sidecar", "-healthcheck"]
+      interval: 5s
+      timeout: 3s
+      start_period: 8s
+      retries: 10
+    volumes:
+      - ../certificates/generated/ca/ca.crt:/etc/sentinel/certs/ca.crt:ro
+      - ../certificates/generated/services/tollgate-sidecar:/etc/sentinel/certs/self:ro
+
+  prometheus:
+    user: "${PROMETHEUS_UID:-65534}:${PROMETHEUS_GID:-65534}"
+    ports: !override
+      - "127.0.0.1:9095:9090"
+    volumes:
+      - ../monitoring/prometheus.mtls.yml:/etc/prometheus/prometheus.yml:ro
+      - ../monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - ../certificates/generated/ca/ca.crt:/etc/sentinel/certs/ca.crt:ro
+      - ../certificates/generated/services/prometheus:/etc/sentinel/certs/self:ro
+      - sentinel_prom_data:/prometheus

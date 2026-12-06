@@ -1,0 +1,7 @@
+.gradle/
+**/build/
+data/
+*.log
+*.pem
+*.key
+*.crt
