@@ -15,7 +15,7 @@ A multi-tenant, distributed API gateway platform designed to enforce shared quot
 ![gRPC](https://img.shields.io/badge/gRPC-Protobuf-244C5A?style=flat-square)
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=flat-square&logo=docker&logoColor=white)
 
-**Designed and developed by [Lokesh Reddy](https://github.com/lokeshreddygoli)**
+**Designed and developed by [Lokesh Reddy](https://github.com/lokeshreddygoli) & [Tejaswini](https://github.com/Tejaswinikanaparthi)**
 
 [Overview](#overview) · [Architecture](#architecture) · [Quick Start](#quick-start) · [Live Demo](#live-demo) · [Engineering Results](#engineering-results) · [Documentation](#documentation)
 
