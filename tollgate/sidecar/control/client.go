@@ -497,16 +497,27 @@ func (c *Client) runLeaseWorkerLoop(ctx context.Context) {
 				c.logger.Debug("async lease ensure failed", "error", err)
 			}
 		case <-ticker.C:
-			for _, p := range c.policyCache.ActivePolicies() {
-				key := tokenbucket.BucketKey{
-					TenantID: p.TenantId,
-					PolicyID: p.PolicyId,
-					RouteID:  p.RouteId,
-				}
-				if err := c.EnsureLeaseSync(ctx, key, p.RouteId, p); err != nil {
-					c.logger.Debug("periodic lease refresh failed", "policyId", p.PolicyId, "error", err)
-				}
+			c.ensureTickerOrStartupLeases(ctx)
+		}
+	}
+}
+
+func (c *Client) ensureTickerOrStartupLeases(ctx context.Context) {
+	for _, p := range c.policyCache.ActivePolicies() {
+		key := tokenbucket.BucketKey{
+			TenantID: p.TenantId,
+			PolicyID: p.PolicyId,
+			RouteID:  p.RouteId,
+		}
+		if c.cfg.DisablePrewarm {
+			// When proactive prewarming is disabled (e.g. sidecar), only renew
+			// leases already acquired on-demand for active traffic.
+			if _, hasLease := c.engine.GetLeaseSnapshot(key); !hasLease {
+				continue
 			}
+		}
+		if err := c.EnsureLeaseSync(ctx, key, p.RouteId, p); err != nil {
+			c.logger.Debug("periodic lease refresh failed", "policyId", p.PolicyId, "error", err)
 		}
 	}
 }
@@ -536,10 +547,7 @@ func (c *Client) runPolicyStreamLoop(ctx context.Context) {
 			continue
 		}
 
-		for _, p := range c.policyCache.ActivePolicies() {
-			key := tokenbucket.BucketKey{TenantID: p.TenantId, PolicyID: p.PolicyId, RouteID: p.RouteId}
-			_ = c.EnsureLeaseSync(ctx, key, p.RouteId, p)
-		}
+		c.ensureTickerOrStartupLeases(ctx)
 
 		streamCtx := c.withGatewayMetadata(ctx)
 		stream, err := c.policyRPC.StreamPolicies(streamCtx, &sentinelv1.StreamPoliciesRequest{

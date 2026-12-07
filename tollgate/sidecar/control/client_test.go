@@ -177,3 +177,74 @@ func TestStableIdempotencyKeysAcrossRetriesAndReleaseAccounting(t *testing.T) {
 		t.Fatalf("defect 8 regression: expected regular=10 standby=2 uncertainLoaned=3 on ReleaseLease, got %+v", rel)
 	}
 }
+
+func TestDisablePrewarmSkipsColdPoliciesButRenewsHeldLeases(t *testing.T) {
+	srv := &retryIdemLeaseServer{acqAttempts: 1, renAttempts: 1}
+	lis := bufconn.Listen(1024 * 1024)
+	grpcSrv := grpc.NewServer()
+	sentinelv1.RegisterLeaseServiceServer(grpcSrv, srv)
+	sentinelv1.RegisterPolicyDistributionServiceServer(grpcSrv, srv)
+	go func() { _ = grpcSrv.Serve(lis) }()
+	defer grpcSrv.Stop()
+
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return lis.Dial() }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	cache := policy.NewCache()
+	specCold := &sentinelv1.PolicySpec{
+		PolicyId: "p-cold", TenantId: "t1", RouteId: "r-cold",
+		RequestsPerSecond: 100, BurstCapacity: 100, QuotaLimit: 20, QuotaWindowSeconds: 60,
+		EnforcementMode: sentinelv1.EnforcementMode_ENFORCEMENT_MODE_STRICT, Enabled: true, Version: 1,
+	}
+	specHot := &sentinelv1.PolicySpec{
+		PolicyId: "p-hot", TenantId: "t1", RouteId: "r-hot",
+		RequestsPerSecond: 100, BurstCapacity: 100, QuotaLimit: 20, QuotaWindowSeconds: 60,
+		EnforcementMode: sentinelv1.EnforcementMode_ENFORCEMENT_MODE_STRICT, Enabled: true, Version: 1,
+	}
+	cache.ApplySnapshot(&sentinelv1.PolicySnapshot{
+		SnapshotSequence: 1,
+		Policies:         []*sentinelv1.PolicySpec{specCold, specHot},
+	}, time.Now().UTC())
+
+	eng := tokenbucket.NewEngine()
+	client := NewClientFromConn(Config{
+		GatewayID:        "tollgate-sidecar",
+		NodeEpoch:        1,
+		DefaultChunkSize: 50,
+		DisablePrewarm:   true,
+	}, conn, cache, eng, nil)
+
+	// Cold sweep with DisablePrewarm=true must acquire 0 leases.
+	client.ensureTickerOrStartupLeases(context.Background())
+	srv.mu.Lock()
+	acqAfterCold := srv.acqAttempts
+	srv.mu.Unlock()
+	if acqAfterCold != 1 {
+		t.Fatalf("expected 0 AcquireLease calls with DisablePrewarm=true on cold policies, got %d", acqAfterCold-1)
+	}
+
+	// Simulate an on-demand acquisition for p-hot whose lease is expiring soon;
+	// subsequent sweep must renew p-hot without prewarming p-cold.
+	hotKey := tokenbucket.BucketKey{TenantID: "t1", PolicyID: "p-hot", RouteID: "r-hot"}
+	if err := client.EnsureLeaseSync(context.Background(), hotKey, "r-hot", specHot); err != nil {
+		t.Fatalf("on-demand EnsureLeaseSync failed: %v", err)
+	}
+	client.ensureTickerOrStartupLeases(context.Background())
+
+	srv.mu.Lock()
+	acqTotal := srv.acqAttempts - 1
+	renTotal := srv.renAttempts - 1
+	srv.mu.Unlock()
+	if acqTotal != 1 {
+		t.Fatalf("expected exactly 1 on-demand AcquireLease call (and none for cold policy), got %d", acqTotal)
+	}
+	if renTotal != 1 {
+		t.Fatalf("expected 1 RenewLease call for expiring held lease, got %d", renTotal)
+	}
+}

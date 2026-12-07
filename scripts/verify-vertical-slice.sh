@@ -117,7 +117,11 @@ for i in 1 2 3; do
   gw_target="${GW_LIST[$(( (i - 1) % ${#GW_LIST[@]} ))]}"
   resp_file=$(mktemp)
   code=$(curl -s "${CURL_TLS_ARGS[@]}" -o "$resp_file" -w "%{http_code}" -H "Authorization: Bearer ${jwt}" "${gw_target}/api/v1/orders/${i}")
-  test "$code" = "200"
+  if [ "$code" != "200" ]; then
+    echo "ERROR: Request ${i} via ${gw_target} returned HTTP ${code} (expected 200): $(cat "$resp_file")" >&2
+    rm -f "$resp_file"
+    exit 1
+  fi
   upstream_tenant=$(cat "$resp_file" | json_get "d['tenantId']")
   rm -f "$resp_file"
   test "$upstream_tenant" = "$tenant_id"
@@ -125,7 +129,10 @@ for i in 1 2 3; do
 done
 
 code4=$(curl -s "${CURL_TLS_ARGS[@]}" -o /dev/null -w "%{http_code}" -H "Authorization: Bearer ${jwt}" "${GW_LIST[0]}/api/v1/orders/4")
-test "$code4" = "429"
+if [ "$code4" != "429" ]; then
+  echo "ERROR: Request 4 via ${GW_LIST[0]} returned HTTP ${code4} (expected 429)" >&2
+  exit 1
+fi
 echo "Request 4 rejected as expected via ${GW_LIST[0]} (HTTP ${code4})"
 
 usage_deadline=$(( $(date +%s) + 15 ))
